@@ -3,6 +3,33 @@ from sqlscope import load_catalog
 from sqlscope.query import *
 from sqlscope.catalog import Constraint, ConstraintColumn
 
+
+@pytest.mark.parametrize('sql, expected_columns, distinct', [
+    ('SELECT a, (SELECT b FROM table2) AS sub_col FROM table1', ['a', 'sub_col'], False),
+    ('SELECT a, d, (SELECT b, c FROM table2) AS sub_col FROM table1', ['a', 'd', 'sub_col'], False),
+    ('SELECT DISTINCT a, (SELECT b FROM table2) AS sub_col FROM table1', ['a', 'sub_col'], True),
+])
+def test_scalar_subquery_output_without_catalog(sql, expected_columns, distinct):
+    query = Query(sql)
+    output = query.main_query.output
+
+    assert [column.name for column in output.columns] == expected_columns
+    assert bool(output.unique_constraints) == distinct
+    assert ('public', None, 'b') in query.output_columns_source
+
+
+@pytest.mark.parametrize('sql, grouped_output_is_unique', [
+    ('SELECT a, COUNT(*) FROM t GROUP BY a', True),
+    ('SELECT DISTINCT a FROM t GROUP BY a', True),
+    ('SELECT a FROM t GROUP BY a, b', False),
+])
+def test_grouped_output_without_catalog(sql, grouped_output_is_unique):
+    from sqlscope.catalog.constraint import ConstraintType
+
+    output = Query(sql).main_query.output
+    assert any(constraint.constraint_type == ConstraintType.GROUP_BY
+               for constraint in output.unique_constraints) == grouped_output_is_unique
+
 # region CTEs
 def test_main_query_no_cte():
     sql = 'SELECT cte.id, orders.amount FROM cte JOIN orders ON cte.id = orders.user_id WHERE orders.amount > 100'

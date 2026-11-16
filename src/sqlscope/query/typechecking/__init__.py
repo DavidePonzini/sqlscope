@@ -5,6 +5,7 @@ from ...dialects import Dialect
 from sqlglot import exp
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.errors import OptimizeError
 
 __all__ = ["get_type"]
 
@@ -21,13 +22,18 @@ def rewrite_expression(
     schema_sqlglot = catalog.to_sqlglot_schema()
     dialect_sqlglot = dialect.get_sqlglot_dialect() if dialect else None
 
-    qualified_expression = qualify(
-        expression=expression,
-        schema=schema_sqlglot,
-        db=search_path,
-        validate_qualify_columns=False,
-        dialect=dialect_sqlglot
-    )
+    try:
+        qualified_expression = qualify(
+            expression=expression.copy(),
+            schema=schema_sqlglot,
+            db=search_path,
+            validate_qualify_columns=False,
+            dialect=dialect_sqlglot
+        )
+    except OptimizeError:
+        # Incomplete catalogs can prevent qualification of scalar subqueries.
+        # Keep their projections and infer the types we can from the original AST.
+        qualified_expression = expression
 
     return annotate_types(
         expression=qualified_expression,

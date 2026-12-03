@@ -223,7 +223,6 @@ class Query(TokenizedSQL):
 
         return _output_columns_source_recursive(self.main_query)
 
-    @property
     def complexity(self) -> QueryComplexity:
         '''Returns a QueryComplexity object representing the complexity of the query.'''
         main_complexity = self.main_query.complexity()
@@ -231,7 +230,7 @@ class Query(TokenizedSQL):
         for cte in self.ctes:
             main_complexity += cte.complexity()
             main_complexity.ctes += 1
-            
+
         return main_complexity
 
     # endregion   

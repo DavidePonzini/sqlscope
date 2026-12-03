@@ -1,9 +1,11 @@
 from dataclasses import replace
 
 import pytest
+from sqlglot import parse_one
 
 from sqlscope.query import Query
 from sqlscope.query.query_complexity import QueryComplexity
+from sqlscope.util.ast import FunctionCounts, count_functions
 
 
 @pytest.fixture
@@ -92,6 +94,33 @@ def test_query_complexity_counts_function_types(zero_complexity):
     )
 
 
+def test_query_complexity_counts_windowed_aggregate_and_its_argument():
+    query = Query('''
+        SELECT SUM(ABS(salary)) FILTER (WHERE salary > 0) OVER pay_window
+        FROM employees
+        WINDOW pay_window AS (ORDER BY id)
+    ''')
+
+    complexity = query.complexity()
+    assert complexity.functions == 1
+    assert complexity.aggregation_functions == 0
+    assert complexity.window_functions == 1
+
+
+def test_query_complexity_counts_each_projection_operation_once():
+    complexity = Query('''
+        SELECT CORR(x, y), CORR(x, y) OVER (),
+               CAST(ABS(x) AS INT) + 1 > 2 AND NOT y IS NULL
+        FROM measurements
+    ''').complexity()
+
+    assert complexity.aggregation_functions == 1
+    assert complexity.window_functions == 1
+    assert complexity.functions == 1
+    assert complexity.operators == 4
+    assert complexity.projections_operations == 9
+
+
 def test_query_complexity_includes_a_scalar_subquery(zero_complexity):
     query = Query('SELECT (SELECT id FROM employees LIMIT 1) AS employee_id')
 
@@ -107,31 +136,79 @@ def test_query_complexity_includes_a_scalar_subquery(zero_complexity):
     )
 
 
-@pytest.mark.xfail(strict=True, reason='Recursive complexity loses the parent nesting level')
-def test_query_complexity_counts_nested_scalar_subquery_depth():
-    query = Query('SELECT (SELECT (SELECT id FROM employees)) AS employee_id')
+@pytest.mark.parametrize('inner_alias', ['', ' AS t'], ids=['unaliased', 'aliased'])
+def test_query_complexity_counts_nested_scalar_subqueries(zero_complexity, inner_alias):
+    inner = 'SELECT id FROM employees'
+    middle = f'SELECT ({inner}){inner_alias}'
+    query = Query(f'SELECT ({middle}) AS employee_id')
 
-    assert query.complexity().max_subquery_depth == 2
+    assert [(subquery.sql, clause, depth)
+            for subquery, clause, depth in query.main_query.selects[0].subqueries] == [
+        (middle, 'SELECT', 1),
+        (inner, 'SELECT', 2),
+    ]
+    assert query.complexity() == replace(
+        zero_complexity,
+        subqueries=2,
+        max_subquery_depth=2,
+        distinct_column_references=1,
+        projections=3,
+        table_references=1,
+        distinct_table_references=1,
+    )
 
 
-@pytest.mark.parametrize('field, expected', [
-    pytest.param(
-        'functions', 0,
-        marks=pytest.mark.xfail(strict=True, reason='Comparison nodes are subtracted from the function count'),
-    ),
-    pytest.param(
-        'operators', 1,
-        marks=pytest.mark.xfail(strict=True, reason='Comparisons are counted as both predicates and binary operators'),
-    ),
-    pytest.param(
-        'where_operators', 1,
-        marks=pytest.mark.xfail(strict=True, reason='WHERE comparisons are counted as both predicates and binary operators'),
-    ),
+@pytest.mark.parametrize('sql, expected', [
+    ('1 > 2', FunctionCounts(predicate=1)),
+    ('x IS NULL', FunctionCounts(predicate=1)),
+    ('x IS DISTINCT FROM y', FunctionCounts(predicate=1)),
+    ("x LIKE 'a%'", FunctionCounts(predicate=1)),
+    ('x IN (1, 2)', FunctionCounts(predicate=1)),
+    ('x BETWEEN 1 AND 2', FunctionCounts(predicate=1)),
+    ('EXISTS (SELECT 1)', FunctionCounts(predicate=1)),
+    ('x NOT IN (1, 2)', FunctionCounts(predicate=1, unary=1)),
+    ('-x + 2 * y', FunctionCounts(binary=2, unary=1)),
+    ('x || y', FunctionCounts(binary=1)),
+    ('x > 0 AND NOT y = 1 OR z IS NULL', FunctionCounts(
+        connector=2, predicate=3, unary=1,
+    )),
 ])
-def test_query_complexity_counts_a_single_comparison(field, expected):
-    query = Query('SELECT id FROM employees WHERE id > 0')
+def test_ast_counts_each_operator_in_one_category(sql, expected):
+    assert count_functions(parse_one(sql)) == expected
 
-    assert getattr(query.complexity(), field) == expected
+
+def test_ast_counts_mysql_xor_as_an_operator():
+    assert count_functions(parse_one('x XOR y', read='mysql')) == FunctionCounts(binary=1)
+
+
+def test_query_complexity_counts_comparisons_once_per_clause():
+    complexity = Query('SELECT 1 > 2 FROM employees WHERE id > 0').complexity()
+
+    assert complexity.functions == 0
+    assert complexity.operators == 2
+    assert complexity.where_operators == 1
+    assert complexity.projections_operations == 1
+
+
+def test_query_complexity_counts_logical_connectors_as_predicates():
+    complexity = Query(
+        'SELECT id FROM employees WHERE id > 0 AND NOT salary = 0'
+    ).complexity()
+
+    assert complexity.functions == 0
+    assert complexity.where_predicates == 1
+    assert complexity.operators == 3
+    assert complexity.where_operators == 3
+
+
+def test_query_complexity_counts_join_connectors_as_predicates():
+    complexity = Query('''
+        SELECT e.id FROM employees AS e
+        JOIN departments AS d ON e.department_id = d.id OR e.backup_department_id = d.id
+    ''').complexity()
+
+    assert complexity.join_predicates == 1
+    assert complexity.operators == 2
 
 
 def test_query_complexity_counts_sibling_subqueries_at_the_same_depth():
@@ -160,7 +237,7 @@ def test_query_complexity_counts_clauses_and_repeated_references():
     assert complexity.table_references == 2
     assert complexity.distinct_table_references == 2
     assert complexity.distinct_column_references == 3
-    assert complexity.join_predicates == 1
+    assert complexity.join_predicates == 0
     assert complexity.where_predicates == 1
     assert complexity.group_by_columns == 1
     assert complexity.having_predicates == 1

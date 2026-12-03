@@ -60,7 +60,7 @@ class QueryComplexity:
     '''The number of window functions used in the query.'''
 
     operators: int | None
-    '''The number of operators used in the whole query.'''
+    '''The number of comparison, unary, and other binary operators across the query, excluding AND and OR.'''
 
     distinct_column_references: int | None
     '''The number of distinct column references in the query.'''
@@ -85,15 +85,15 @@ class QueryComplexity:
     '''The number of distinct table references in the query.'''
 
     join_predicates: int
-    '''The number of join predicates in the query.'''
+    '''The number of AND and OR connectors across all JOIN conditions.'''
     # endregion
 
     # region: WHERE
     where_predicates: int
-    '''The number of predicates across all WHERE clauses in the query.'''
+    '''The number of AND and OR connectors across all WHERE clauses.'''
 
     where_operators: int
-    '''The number of operators across all WHERE clauses in the query.'''
+    '''The number of comparison, unary, and other binary operators across all WHERE clauses, excluding AND and OR.'''
     # endregion
 
     # region: GROUP BY
@@ -103,7 +103,7 @@ class QueryComplexity:
 
     # region: HAVING
     having_predicates: int
-    '''The number of predicates across all HAVING clauses in the query.'''
+    '''The number of AND and OR connectors across all HAVING clauses.'''
     # endregion
 
     # region: ORDER BY

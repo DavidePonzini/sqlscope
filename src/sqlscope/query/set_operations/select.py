@@ -835,7 +835,7 @@ class Select(SetOperation, TokenizedSQL):
         return f'{pre}{self.__class__.__name__}("{stripped_sql}" | {output_columns}{ast_status})'
     
     def complexity(self) -> QueryComplexity:
-        subqueries = len(self.subqueries)
+        direct_subqueries = [subquery for subquery, _, depth in self.subqueries if depth == 1]
         max_subquery_depth = max((depth for _, _, depth in self.subqueries), default=0)
 
         stripped = self.strip_subqueries()
@@ -845,7 +845,7 @@ class Select(SetOperation, TokenizedSQL):
             functions = function_counts.other
             aggregation_functions = function_counts.aggregation
             window_functions = function_counts.window
-            operators = function_counts.binary + function_counts.unary + function_counts.predicate
+            operators = function_counts.operators
 
             distinct_columns = { f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}' for col in stripped.ast.find_all(exp.Column) }
             distinct_columns = len(distinct_columns)
@@ -862,11 +862,11 @@ class Select(SetOperation, TokenizedSQL):
         table_references = len(stripped.referenced_tables)
         distinct_table_references = len({ (t.schema_name, t.name) for t in stripped.referenced_tables })
 
-        join_predicates = sum(count.predicate for count in (util.ast.count_functions(cond) for cond in stripped.get_join_conditions()))
+        join_predicates = sum(util.ast.count_functions(cond).connector for cond in stripped.get_join_conditions())
         
         where_counts = util.ast.count_functions(stripped.where) if stripped.where else None
         where_predicates = where_counts.connector if where_counts else 0
-        where_operators = where_counts.binary + where_counts.unary + where_counts.predicate if where_counts else 0
+        where_operators = where_counts.operators if where_counts else 0
         group_by_columns = len(stripped.group_by)
         having_predicates = util.ast.count_functions(stripped.having).connector if stripped.having else 0
         order_by_columns = len(stripped.order_by)
@@ -874,7 +874,7 @@ class Select(SetOperation, TokenizedSQL):
         result = QueryComplexity(
             ctes=0,             # this is a single SELECT query, so no CTEs are present
             set_operations=0,   # this is a single SELECT query, so no set operations are present
-            subqueries=subqueries,
+            subqueries=len(direct_subqueries),
             max_subquery_depth=max_subquery_depth,
             functions=functions,
             aggregation_functions=aggregation_functions,
@@ -896,8 +896,8 @@ class Select(SetOperation, TokenizedSQL):
             has_offset=self.offset is not None,
         )
 
-        # subqueries are counted separately to preserve their clauses in the right place
-        for subquery, _, _ in self.subqueries:
+        # Each direct subquery accounts for its own descendants.
+        for subquery in direct_subqueries:
             result += subquery.complexity()
 
         return result

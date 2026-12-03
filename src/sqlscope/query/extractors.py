@@ -120,9 +120,7 @@ def extract_subqueries_tokens(sql: str) -> list[tuple[str, str, int]]:
                     subq_depth = depth + 1
                     results.append((inner.value, current_clause or 'UNKNOWN', subq_depth))
 
-                    # Re-parse inner and continue walking deeper with incremented depth
-                    for inner_stmt in inner.tokens:
-                        _walk(inner_stmt, current_clause=None, depth=subq_depth)
+                    _walk(inner, depth=subq_depth)
                 else:
                     # Normal group: keep same depth and clause context
                     _walk(tok, current_clause=current_clause, depth=depth)

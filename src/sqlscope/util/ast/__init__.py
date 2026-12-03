@@ -72,11 +72,11 @@ class FunctionCounts:
     aggregation: int = 0
     '''Aggregation functions (COUNT, SUM, AVG, etc.)'''
     connector: int = 0
-    '''Logical operators (AND, OR, XOR)'''
+    '''AND and OR connectors.'''
     predicate: int = 0
     '''Comparison operators (=, !=, >, <, IN, LIKE, IS, BETWEEN)'''
     binary: int = 0
-    '''Arithmetic operators (+, -, *, /, ||, bitwise operators)'''
+    '''Other binary operators (arithmetic, concatenation, bitwise operators, XOR).'''
     unary: int = 0
     '''Unary operators (NOT, -, ~)'''
     window: int = 0
@@ -87,41 +87,51 @@ class FunctionCounts:
     '''Other function calls not covered above (e.g., COALESCE, NULLIF, EXTRACT, etc.)'''
 
     @property
+    def operators(self) -> int:
+        return self.predicate + self.binary + self.unary
+
+    @property
     def total(self) -> int:
         return (
             self.aggregation +
             self.connector +
-            self.predicate +
-            self.binary +
-            self.unary +
+            self.operators +
             self.window +
             self.cast +
             self.other
         )
 
 def count_functions(expr: exp.Expr) -> FunctionCounts:
-    TYPES = (
-        exp.Func,      # Any function call, including the ones below
-        exp.AggFunc,   # COUNT, SUM, AVG, etc.
-        exp.Connector, # AND, OR, XOR
-        exp.Predicate, # =, !=, >, <, IN, LIKE, IS, BETWEEN
-        exp.Binary,    # +, -, *, /, ||, bitwise operators
-        exp.Unary,     # NOT, -, ~
-        exp.Window,    # OVER (...) wrapper
-        exp.Cast,      # CAST(x AS y) and x::y
+    # OVER (exp.Window) acts as a wrapper for an exp.Func, so we need to exclude the function call
+    #   that OVER applies to from the regular count of functions.
+    # We do this by collecting the ids of all Func nodes that are wrapped by a Window node,
+    #   and then excluding those ids from the list of all Func nodes.
+    window_functions = set()
+    for window in expr.find_all(exp.Window):
+        function = window.this
+        while isinstance(function, (exp.Filter, exp.WithinGroup, exp.IgnoreNulls, exp.RespectNulls)):
+            function = function.this
+        if isinstance(function, exp.Func):
+            window_functions.add(id(function))
+
+    # SQLGlot represents comparisons, connectors, and CORR as binary nodes.
+    # Assign each node to its first matching category, from specific to general.
+    categories = (
+        ('connector', (exp.And, exp.Or)),
+        ('predicate', exp.Predicate),
+        ('aggregation', exp.AggFunc),
+        ('cast', exp.Cast),
+        ('binary', exp.Binary),
+        ('unary', exp.Unary),
+        ('other', exp.Func),
     )
+    counts = dict.fromkeys((category for category, _ in categories), 0)
+    for node in expr.walk():
+        if id(node) in window_functions:
+            continue
+        for category, node_type in categories:
+            if isinstance(node, node_type):
+                counts[category] += 1
+                break
 
-    counts: dict[type, int] = {}
-    for t in TYPES:
-        counts[t] = len(list(expr.find_all(t)))
-
-    return FunctionCounts(
-        aggregation=counts[exp.AggFunc],
-        connector=counts[exp.Connector],
-        predicate=counts[exp.Predicate],
-        binary=counts[exp.Binary],
-        unary=counts[exp.Unary],
-        window=counts[exp.Window],
-        cast=counts[exp.Cast],
-        other=counts[exp.Func] - sum(counts[t] for t in TYPES if t != exp.Func),
-    )    
+    return FunctionCounts(window=len(window_functions), **counts)

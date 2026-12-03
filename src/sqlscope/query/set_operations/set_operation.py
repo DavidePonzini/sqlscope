@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .select import Select
 
+from ..query_complexity import QueryComplexity
 from ...dialects import Dialect
 
 
@@ -57,6 +58,11 @@ class SetOperation(ABC):
     def selects(self) -> list['Select']:
         '''Returns a list of all Select nodes in the tree.'''
         return []
+
+    @abstractmethod
+    def complexity(self) -> QueryComplexity:
+        '''Returns a QueryComplexity object representing the complexity of the query.'''
+        pass
     
     
 

@@ -4,6 +4,7 @@ from sqlglot import exp
 
 from .set_operations import SetOperation, BinarySetOperation, Select, create_set_operation_tree
 from .tokenized_sql import TokenizedSQL
+from .query_complexity import QueryComplexity
 from ..catalog import Catalog
 from .. import util
 from ..dialects import Dialect
@@ -221,6 +222,17 @@ class Query(TokenizedSQL):
             return result
 
         return _output_columns_source_recursive(self.main_query)
+
+    @property
+    def complexity(self) -> QueryComplexity:
+        '''Returns a QueryComplexity object representing the complexity of the query.'''
+        main_complexity = self.main_query.complexity()
+
+        for cte in self.ctes:
+            main_complexity += cte.complexity()
+            main_complexity.ctes += 1
+            
+        return main_complexity
 
     # endregion   
 

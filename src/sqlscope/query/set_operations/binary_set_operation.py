@@ -1,4 +1,5 @@
 from .set_operation import SetOperation
+from ..query_complexity import QueryComplexity
 from ...catalog import Table, Constraint, ConstraintType, ConstraintColumn
 
 from abc import ABC
@@ -143,7 +144,17 @@ class BinarySetOperation(SetOperation, ABC):
         except Exception:
             return None
     
+    def complexity(self) -> QueryComplexity:
+        # Combine the complexity of the left and right set operations, and add one for this set operation
 
+        left_complexity = self.left.complexity()
+        right_complexity = self.right.complexity()
+
+        combined_complexity = left_complexity + right_complexity
+        combined_complexity.set_operations += 1
+
+        return combined_complexity
+    
 class Union(BinarySetOperation):
     '''Represents a SQL UNION operation.'''
     def __init__(

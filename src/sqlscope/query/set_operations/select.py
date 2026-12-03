@@ -1,4 +1,5 @@
 from .set_operation import SetOperation
+from ..query_complexity import QueryComplexity
 from .. import extractors
 from ..tokenized_sql import TokenizedSQL
 from ..typechecking import get_type, rewrite_expression
@@ -832,4 +833,72 @@ class Select(SetOperation, TokenizedSQL):
         output_columns = f'Output columns: {len(self.output.columns)}'
 
         return f'{pre}{self.__class__.__name__}("{stripped_sql}" | {output_columns}{ast_status})'
+    
+    def complexity(self) -> QueryComplexity:
+        subqueries = len(self.subqueries)
+        max_subquery_depth = max((depth for _, _, depth in self.subqueries), default=0)
+
+        stripped = self.strip_subqueries()
+        
+        if stripped.ast:
+            function_counts = util.ast.count_functions(stripped.ast)
+            functions = function_counts.other
+            aggregation_functions = function_counts.aggregation
+            window_functions = function_counts.window
+            operators = function_counts.binary + function_counts.unary + function_counts.predicate
+
+            distinct_columns = { f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}' for col in stripped.ast.find_all(exp.Column) }
+            distinct_columns = len(distinct_columns)
+
+            projection_operations_counts = sum(util.ast.count_functions(col).total for col in stripped.ast.expressions)
+        else:
+            functions = None
+            aggregation_functions = None
+            window_functions = None
+            operators = None
+            distinct_columns = None
+            projection_operations_counts = None
+
+        table_references = len(stripped.referenced_tables)
+        distinct_table_references = len({ (t.schema_name, t.name) for t in stripped.referenced_tables })
+
+        join_predicates = sum(count.predicate for count in (util.ast.count_functions(cond) for cond in stripped.get_join_conditions()))
+        
+        where_counts = util.ast.count_functions(stripped.where) if stripped.where else None
+        where_predicates = where_counts.connector if where_counts else 0
+        where_operators = where_counts.binary + where_counts.unary + where_counts.predicate if where_counts else 0
+        group_by_columns = len(stripped.group_by)
+        having_predicates = util.ast.count_functions(stripped.having).connector if stripped.having else 0
+        order_by_columns = len(stripped.order_by)
+
+        result = QueryComplexity(
+            ctes=0,             # this is a single SELECT query, so no CTEs are present
+            set_operations=0,   # this is a single SELECT query, so no set operations are present
+            subqueries=subqueries,
+            max_subquery_depth=max_subquery_depth,
+            functions=functions,
+            aggregation_functions=aggregation_functions,
+            window_functions=window_functions,
+            operators=operators,
+            distinct_column_references=distinct_columns,
+            projections=len(self.output.columns),
+            projections_operations=projection_operations_counts,
+            has_distinct=self.distinct,
+            table_references=table_references,
+            distinct_table_references=distinct_table_references,
+            join_predicates=join_predicates,
+            where_predicates=where_predicates,
+            where_operators=where_operators,
+            group_by_columns=group_by_columns,
+            having_predicates=having_predicates,
+            order_by_columns=order_by_columns,
+            has_limit=self.limit is not None,
+            has_offset=self.offset is not None,
+        )
+
+        # subqueries are counted separately to preserve their clauses in the right place
+        for subquery, _, _ in self.subqueries:
+            result += subquery.complexity()
+
+        return result
     # endregion

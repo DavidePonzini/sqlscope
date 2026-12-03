@@ -34,7 +34,7 @@ def is_string(target: DataType.Type):
 def is_date(target: DataType.Type):
     return target in DataType.TEMPORAL_TYPES
 
-def error_message(expression: exp.Expression | str, found: ResultType | str, expected: ResultType | str | None = None) -> tuple[str, str, str | None]:
+def error_message(expression: exp.Expr | str, found: ResultType | str, expected: ResultType | str | None = None) -> tuple[str, str, str | None]:
     '''Return an error message tuple containing (sql_snippet, found_type, expected_type).'''
     if expected is not None:
         if isinstance(expected, ResultType):
@@ -45,7 +45,7 @@ def error_message(expression: exp.Expression | str, found: ResultType | str, exp
         found = found.data_type_str
     found = found.lower()
 
-    if isinstance(expression, exp.Expression):
+    if isinstance(expression, exp.Expr):
         expression = expression.sql()
 
     return (expression, found, expected)

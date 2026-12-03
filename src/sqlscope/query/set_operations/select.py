@@ -78,7 +78,7 @@ class Select(SetOperation, TokenizedSQL):
             if not catalog.has_table(search_path=table.schema_name, table_name=table.name):
                 catalog.get_schema(table.schema_name)[table.name] = deepcopy(table)
 
-    def _resolve_from_expression(self, expr: exp.Expression, visible_tables: list[Table]) -> Table | None:
+    def _resolve_from_expression(self, expr: exp.Expr, visible_tables: list[Table]) -> Table | None:
         '''Resolves a FROM/JOIN expression into the table it contributes to this query scope.'''
         if isinstance(expr, exp.Subquery):
             table_name_out = util.ast.subquery.get_name(expr)
@@ -125,7 +125,7 @@ class Select(SetOperation, TokenizedSQL):
         scopes: list[list[Table]] = []
 
         from_expr = self.ast.args.get('from_')
-        from_items: list[exp.Expression] = []
+        from_items: list[exp.Expr] = []
         if from_expr:
             from_items.append(from_expr.this)
         from_items.extend(join.this for join in self.ast.args.get('joins', []))
@@ -288,7 +288,7 @@ class Select(SetOperation, TokenizedSQL):
                 else:
                     result.add_column(name=get_anonymous_column_name(), column_type='None')
 
-            def add_literal(column: exp.Literal | exp.Expression) -> None:
+            def add_literal(column: exp.Expr) -> None:
                 '''Add a literal or computed expression as a pseudo-column (e.g. SELECT 1, SELECT a+b).'''
                 res_type = get_type(column, catalog=self.catalog, search_path=self.search_path)
 
@@ -418,7 +418,7 @@ class Select(SetOperation, TokenizedSQL):
     # endregion
 
     # region Joins
-    def get_join_conditions(self) -> list[exp.Expression]:
+    def get_join_conditions(self) -> list[exp.Expr]:
         '''Returns a list of join conditions used in the main query.'''
         if not self.ast:
             return []
@@ -742,7 +742,7 @@ class Select(SetOperation, TokenizedSQL):
         return self._output
     
     @property
-    def where(self) -> exp.Expression | None:
+    def where(self) -> exp.Expr | None:
         if not self.ast:
             return None
         where = self.ast.args.get('where')
@@ -752,7 +752,7 @@ class Select(SetOperation, TokenizedSQL):
         return where.this
 
     @property
-    def group_by(self) -> list[exp.Expression]:
+    def group_by(self) -> list[exp.Expr]:
         if not self.ast:
             return []
         group = self.ast.args.get('group')
@@ -762,7 +762,7 @@ class Select(SetOperation, TokenizedSQL):
         return group.expressions
 
     @property
-    def having(self) -> exp.Expression | None:
+    def having(self) -> exp.Expr | None:
         if not self.ast:
             return None
         having = self.ast.args.get('having')
@@ -772,7 +772,7 @@ class Select(SetOperation, TokenizedSQL):
         return having.this
     
     @property
-    def order_by(self) -> list[exp.Expression]:
+    def order_by(self) -> list[exp.Expr]:
         if not self.ast:
             return []
         order = self.ast.args.get('order')

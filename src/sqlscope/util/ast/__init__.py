@@ -8,7 +8,7 @@ import sqlglot.optimizer.normalize
 from sqlglot import exp
 from copy import deepcopy
 
-def extract_DNF(expr) -> list[exp.Expression]:
+def extract_DNF(expr) -> list[exp.Expr]:
     '''Given a boolean expression, extract its Disjunctive Normal Form (DNF)'''
     expr = deepcopy(expr)       # Avoid modifying the original expression
 
@@ -23,7 +23,7 @@ def extract_DNF(expr) -> list[exp.Expression]:
     
     disjuncts = dnf_expr.flatten()  # list Di (A1 OR A2 OR ... OR Dn)
     
-    result: list[exp.Expression] = []
+    result: list[exp.Expr] = []
     for disj in disjuncts:
         # Remove outer parentheses from each disjunct
         while isinstance(disj, exp.Paren):
@@ -32,7 +32,7 @@ def extract_DNF(expr) -> list[exp.Expression]:
 
     return result
 
-def extract_CNF(expr) -> list[exp.Expression]:
+def extract_CNF(expr) -> list[exp.Expr]:
     '''Given a boolean expression, extract its Conjunctive Normal Form (CNF)'''
     expr = deepcopy(expr)       # Avoid modifying the original expression
 
@@ -47,7 +47,7 @@ def extract_CNF(expr) -> list[exp.Expression]:
     
     conjuncts = cnf_expr.flatten()  # list Ci (A1 AND A2 AND ... AND Cn)
 
-    result: list[exp.Expression] = []
+    result: list[exp.Expr] = []
     for conj in conjuncts:
         # Remove outer parentheses from each conjunct
         while isinstance(conj, exp.Paren):
@@ -56,7 +56,7 @@ def extract_CNF(expr) -> list[exp.Expression]:
 
     return result
 
-def extract_column_equalities(expr: exp.Expression) -> list[tuple[exp.Column, exp.Column]]:
+def extract_column_equalities(expr: exp.Expr) -> list[tuple[exp.Column, exp.Column]]:
     equalities = []
     conjuncts = extract_CNF(expr)
     for conj in conjuncts:

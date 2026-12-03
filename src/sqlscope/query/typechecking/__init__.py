@@ -10,11 +10,11 @@ from sqlglot.errors import OptimizeError
 __all__ = ["get_type"]
 
 def rewrite_expression(
-        expression: exp.Expression,
+        expression: exp.Expr,
         catalog: Catalog,
         search_path: str = 'public',
         dialect: Dialect | None = None,
-    ) -> exp.Expression:
+    ) -> exp.Expr:
     '''
     Rewrites the expression by annotating types to its nodes based on the catalog.
     '''
@@ -43,7 +43,7 @@ def rewrite_expression(
 
 # This function needs to be called on a typed expression
 def collect_errors(
-        expression: exp.Expression,
+        expression: exp.Expr,
         catalog: Catalog,
         search_path: str = 'public',
         dialect: Dialect | None = None,

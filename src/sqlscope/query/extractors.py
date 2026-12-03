@@ -44,7 +44,7 @@ def extract_comparisons(tokens, current_clause: str = 'NONE') -> list[tuple[sqlp
             result.extend(extract_comparisons(token.tokens, current_clause))
     return result
 
-def remove_ctes(ast: E.Expression | None) -> str:
+def remove_ctes(ast: E.Expr | None) -> str:
     '''Removes CTEs from the SQL query and returns the main query as a string.'''
 
     if ast is None:
@@ -55,9 +55,9 @@ def remove_ctes(ast: E.Expression | None) -> str:
     ast_copy.set('with', None)
     return ast_copy.sql()
 
-def extract_subqueries_ast(ast: E.Expression | None) -> list[E.Subquery]:
+def extract_subqueries_ast(ast: E.Expr | None) -> list[E.Subquery]:
     '''
-        Extracts subqueries from the SQL query and returns them as a list of sqlglot Expression objects.
+        Extracts subqueries from the SQL query and returns them as a list of sqlglot Subquery objects.
 
         This function relies on AST parsing.
     '''

@@ -39,7 +39,7 @@ class BinarySetOperation(SetOperation, ABC):
         '''Trailing SQL clauses (e.g., ORDER BY, LIMIT) applied at this level.'''
 
         # Cached properties
-        self._trailing_ast: exp.Expression | None = None
+        self._trailing_ast: exp.Expr | None = None
 
     def __repr__(self, pre: str = '') -> str:
         modifiers = []
@@ -61,7 +61,7 @@ class BinarySetOperation(SetOperation, ABC):
         return result
 
     @property
-    def trailing_ast(self) -> exp.Expression | None:
+    def trailing_ast(self) -> exp.Expr | None:
         '''Parses and returns the AST of the trailing SQL clauses (e.g., ORDER BY, LIMIT) if present, with a fake `SELECT 1` prefix.'''
         if self.trailing_sql is None:
             return None
@@ -111,7 +111,7 @@ class BinarySetOperation(SetOperation, ABC):
         return self.left.selects + self.right.selects
     
     @property
-    def order_by(self) -> list[exp.Expression]:
+    def order_by(self) -> list[exp.Expr]:
         if not self.trailing_ast:
             return []
         order = self.trailing_ast.args.get('order')

@@ -1,7 +1,8 @@
 import pytest
+from sqlglot import exp
 from sqlscope import load_catalog
 from sqlscope.query import *
-from sqlscope.catalog import Constraint, ConstraintColumn
+from sqlscope.catalog import Constraint, ConstraintColumn, ConstraintType
 
 
 @pytest.mark.parametrize('sql, expected_columns, distinct', [
@@ -24,8 +25,6 @@ def test_scalar_subquery_output_without_catalog(sql, expected_columns, distinct)
     ('SELECT a FROM t GROUP BY a, b', False),
 ])
 def test_grouped_output_without_catalog(sql, grouped_output_is_unique):
-    from sqlscope.catalog.constraint import ConstraintType
-
     output = Query(sql).main_query.output
     assert any(constraint.constraint_type == ConstraintType.GROUP_BY
                for constraint in output.unique_constraints) == grouped_output_is_unique
@@ -156,7 +155,6 @@ def test_select_star_on_a_table():
 
 # region set_operations
 
-@pytest.mark.xfail(reason="Not implemented yet")
 def test_set_operation_order_by_limit_offset_left():
     db = 'miedema'
     catalog_db = load_catalog(f"datasets/catalogs/{db}.json")
@@ -168,9 +166,14 @@ def test_set_operation_order_by_limit_offset_left():
     assert isinstance(query.main_query.left, Select)
     assert query.main_query.left.limit == 3
     assert query.main_query.left.offset == 1
-    assert query.main_query.left.order_by == [('sname', 'ASC')]
+    order, = query.main_query.left.order_by
+    assert isinstance(order, exp.Ordered)
+    assert order.this == exp.column('sname')
+    assert not order.args.get('desc')
+    assert query.main_query.order_by == []
+    assert query.main_query.limit is None
+    assert query.main_query.offset is None
 
-@pytest.mark.xfail(reason="Not implemented yet")
 def test_set_operation_order_by_limit_offset_right():
     db = 'miedema'
     catalog_db = load_catalog(f"datasets/catalogs/{db}.json")
@@ -181,7 +184,13 @@ def test_set_operation_order_by_limit_offset_right():
     assert isinstance(query.main_query, BinarySetOperation)
     assert query.main_query.limit == 3
     assert query.main_query.offset == 1
-    assert query.main_query.order_by == [('sname', 'ASC')]
+    order, = query.main_query.order_by
+    assert isinstance(order, exp.Ordered)
+    assert order.this == exp.column('sname')
+    assert not order.args.get('desc')
+    assert query.main_query.right.order_by == []
+    assert query.main_query.right.limit is None
+    assert query.main_query.right.offset is None
 
 def test_set_operation_intersect_precedence1():
     sql = "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3"
@@ -384,10 +393,37 @@ def test_natural_join_equalities_before_regular_join():
         'city': {0, 1},
     }
 
-# TODO: Implement tests for set operations properties
-@pytest.mark.xfail(reason="Not yet implemented")
-def test_set_operation_properties():
-    assert False, 'Not yet implemented'
+@pytest.mark.parametrize(('operator', 'operation_type'), [
+    ('UNION', Union),
+    ('INTERSECT', Intersect),
+    ('EXCEPT', Except),
+])
+@pytest.mark.parametrize(('modifier', 'distinct'), [
+    ('', True),
+    (' DISTINCT', True),
+    (' ALL', False),
+])
+def test_set_operation_properties(operator, operation_type, modifier, distinct):
+    query = Query(
+        f'SELECT 1 AS id, 2 AS value {operator}{modifier} '
+        'SELECT 3 AS other_id, 4 AS other_value'
+    )
+    operation = query.main_query
+
+    assert isinstance(operation, operation_type)
+    assert operation.distinct is distinct
+
+    output = operation.output
+    assert [column.name for column in output.columns] == ['id', 'value']
+    if distinct:
+        assert output.unique_constraints == [
+            Constraint(
+                {ConstraintColumn(column.name, column.table_idx) for column in output.columns},
+                ConstraintType.SET_OP,
+            ),
+        ]
+    else:
+        assert output.unique_constraints == []
 # endregion
 
 ### Helper function ###

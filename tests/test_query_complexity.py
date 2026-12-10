@@ -21,6 +21,7 @@ def zero_complexity():
         operators=0,
         distinct_column_references=0,
         projections=0,
+        projection_stars=0,
         projections_operations=0,
         has_distinct=False,
         table_references=0,
@@ -39,7 +40,7 @@ def zero_complexity():
 @pytest.mark.parametrize('field', [
     'ctes', 'set_operations', 'subqueries', 'functions', 'aggregation_functions',
     'window_functions', 'operators', 'distinct_column_references', 'projections',
-    'projections_operations', 'table_references', 'distinct_table_references',
+    'projection_stars', 'projections_operations', 'table_references', 'distinct_table_references',
     'join_predicates', 'where_predicates', 'where_operators', 'group_by_columns',
     'having_predicates', 'order_by_columns',
 ])
@@ -54,15 +55,15 @@ def test_complexity_adds_counts_without_mutating_operands(zero_complexity, field
 
 @pytest.mark.parametrize('field', [
     'functions', 'aggregation_functions', 'window_functions', 'operators',
-    'distinct_column_references', 'projections_operations',
+    'distinct_column_references', 'projection_stars', 'projections_operations',
 ])
-def test_complexity_treats_missing_counts_as_zero(zero_complexity, field):
+def test_complexity_preserves_known_counts_when_combining_with_missing_counts(zero_complexity, field):
     missing = replace(zero_complexity, **{field: None})
     known = replace(zero_complexity, **{field: 4})
 
     assert missing + known == known
     assert known + missing == known
-    assert missing + missing == zero_complexity
+    assert missing + missing == missing
 
 
 def test_complexity_combines_depth_and_clause_flags(zero_complexity):
@@ -76,6 +77,25 @@ def test_complexity_combines_depth_and_clause_flags(zero_complexity):
 
 def test_literal_query_complexity(zero_complexity):
     assert Query('SELECT 1').complexity() == replace(zero_complexity, projections=1)
+
+
+@pytest.mark.parametrize(('sql', 'projections', 'projection_stars'), [
+    ('SELECT id, salary * 2 AS doubled_salary FROM employees', 2, 0),
+    ('SELECT * FROM employees', 0, 1),
+    ('SELECT e.*, e.id FROM employees AS e', 1, 1),
+    ('SELECT e.*, d.*, e.id FROM employees AS e CROSS JOIN departments AS d', 1, 2),
+    ('SELECT COUNT(*) FROM employees', 1, 0),
+    ('SELECT *, 3 AS c FROM (SELECT 1 AS a, 2 AS b) AS t', 3, 1),
+    ('SELECT t.*, 3 AS c FROM (SELECT 1 AS a, 2 AS b) AS t', 3, 1),
+    ('WITH t AS (SELECT * FROM employees) SELECT * FROM t UNION ALL SELECT id FROM contractors', 1, 2),
+], ids=[
+    'explicit-expressions', 'unqualified-star', 'qualified-star', 'multiple-stars',
+    'aggregate-argument', 'expanded-star', 'expanded-qualified-star', 'cte-and-union',
+])
+def test_query_complexity_counts_projections_and_stars(sql, projections, projection_stars):
+    complexity = Query(sql).complexity()
+
+    assert (complexity.projections, complexity.projection_stars) == (projections, projection_stars)
 
 
 def test_query_complexity_counts_function_types(zero_complexity):

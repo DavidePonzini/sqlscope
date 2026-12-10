@@ -1,5 +1,10 @@
 from dataclasses import dataclass
 
+def sum_or_none(a: int | None, b: int | None) -> int | None:
+    '''Sums two nullable integers, returning None if both are None.'''
+    if a is None and b is None:
+        return None
+    return (a or 0) + (b or 0)
 
 @dataclass
 class QueryComplexity:
@@ -17,13 +22,14 @@ class QueryComplexity:
             set_operations=self.set_operations + other.set_operations,
             subqueries=self.subqueries + other.subqueries,
             max_subquery_depth=max(self.max_subquery_depth, other.max_subquery_depth),
-            functions=(self.functions or 0) + (other.functions or 0),
-            aggregation_functions=(self.aggregation_functions or 0) + (other.aggregation_functions or 0),
-            window_functions=(self.window_functions or 0) + (other.window_functions or 0),
-            operators=(self.operators or 0) + (other.operators or 0),
-            distinct_column_references=(self.distinct_column_references or 0) + (other.distinct_column_references or 0),
+            functions=sum_or_none(self.functions, other.functions),
+            aggregation_functions=sum_or_none(self.aggregation_functions, other.aggregation_functions),
+            window_functions=sum_or_none(self.window_functions, other.window_functions),
+            operators=sum_or_none(self.operators, other.operators),
+            distinct_column_references=sum_or_none(self.distinct_column_references, other.distinct_column_references),
             projections=self.projections + other.projections,
-            projections_operations=(self.projections_operations or 0) + (other.projections_operations or 0),
+            projection_stars=sum_or_none(self.projection_stars, other.projection_stars),
+            projections_operations=sum_or_none(self.projections_operations, other.projections_operations),
             has_distinct=self.has_distinct or other.has_distinct,
             table_references=self.table_references + other.table_references,
             distinct_table_references=self.distinct_table_references + other.distinct_table_references,
@@ -68,7 +74,10 @@ class QueryComplexity:
 
     # region: SELECT
     projections: int
-    '''The number of projections (i.e., selected columns) in the query.'''
+    '''The number of explicitly projected columns across the query.'''
+
+    projection_stars: int | None
+    '''The number of SELECT-list items that are * or table.* across the query.'''
 
     projections_operations: int | None
     '''The number of operations (e.g., functions, expressions) in the projections of the query.'''

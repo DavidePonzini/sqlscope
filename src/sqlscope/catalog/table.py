@@ -34,7 +34,8 @@ class Table:
                    is_constant: bool = False,
                    fk_schema: str | None = None,
                    fk_table: str | None = None,
-                   fk_column: str | None = None) -> Column:
+                   fk_column: str | None = None,
+                   is_star: bool = False) -> Column:
         '''Adds a column to the table and returns it.'''
         column = Column(name=name,
                         column_type=column_type,
@@ -43,6 +44,7 @@ class Table:
                         numeric_scale=numeric_scale,
                         is_nullable=is_nullable,
                         is_constant=is_constant,
+                        is_star=is_star,
                         fk_schema=fk_schema,
                         fk_table=fk_table,
                         fk_column=fk_column)

@@ -199,7 +199,8 @@ class Select(SetOperation, TokenizedSQL):
                             table_idx=idx,
                             column_type=col.column_type,
                             is_nullable=col.is_nullable,
-                            is_constant=col.is_constant
+                            is_constant=col.is_constant,
+                            is_star=True,
                         )
 
             def add_alias(column: exp.Alias) -> None:
@@ -251,7 +252,8 @@ class Select(SetOperation, TokenizedSQL):
                             table_idx=self.referenced_tables.index(table),
                             column_type=res_type.data_type_str,
                             is_nullable=res_type.nullable,
-                            is_constant=res_type.constant
+                            is_constant=res_type.constant,
+                            is_star=True,
                         )
 
             def add_column(column: exp.Column) -> None:
@@ -847,9 +849,15 @@ class Select(SetOperation, TokenizedSQL):
             window_functions = function_counts.window
             operators = function_counts.operators
 
-            distinct_columns = { f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}' for col in stripped.ast.find_all(exp.Column) }
+            distinct_columns = {
+                f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}'
+                for col in stripped.ast.find_all(exp.Column)
+                if not col.is_star
+            }
             distinct_columns = len(distinct_columns)
 
+            projection_stars = sum(col.is_star for col in stripped.ast.expressions)
+            projections = len(stripped.ast.expressions) - projection_stars
             projection_operations_counts = sum(util.ast.count_functions(col).total for col in stripped.ast.expressions)
         else:
             functions = None
@@ -857,6 +865,8 @@ class Select(SetOperation, TokenizedSQL):
             window_functions = None
             operators = None
             distinct_columns = None
+            projection_stars = None
+            projections = sum(not col.is_star for col in self.output.columns)
             projection_operations_counts = None
 
         table_references = len(stripped.referenced_tables)
@@ -881,7 +891,8 @@ class Select(SetOperation, TokenizedSQL):
             window_functions=window_functions,
             operators=operators,
             distinct_column_references=distinct_columns,
-            projections=len(self.output.columns),
+            projections=projections,
+            projection_stars=projection_stars,
             projections_operations=projection_operations_counts,
             has_distinct=self.distinct,
             table_references=table_references,

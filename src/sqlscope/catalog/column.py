@@ -17,6 +17,7 @@ class Column:
     fk_schema: str | None = None
     fk_table: str | None = None
     fk_column: str | None = None
+    is_star: bool = False
 
     def __post_init__(self):
         self.real_name = self.name
@@ -30,6 +31,7 @@ class Column:
         indent = '  ' * level
 
         idx_str = f'table_idx={self.table_idx}, ' if self.table_idx is not None else ''
+        is_star_str = f'is_star={self.is_star}, ' if self.is_star else ''
         return f'{indent}Column(' \
                     f'name=\'{self.name}\',{" " * (max_col_len - len(self.name))} ' \
                     f'real_name=\'{self.real_name}\',{" " * (max_col_len - len(self.real_name))} ' \
@@ -38,6 +40,7 @@ class Column:
                     f'is_nullable={self.is_nullable}, ' \
                     f'is_constant={self.is_constant}, ' \
                     f'type=\'{self.column_type}\'' \
+                    f'{is_star_str}' \
                 f')'
 
     def to_dict(self) -> dict:

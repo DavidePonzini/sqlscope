@@ -223,12 +223,17 @@ class Query(TokenizedSQL):
 
         return _output_columns_source_recursive(self.main_query)
 
-    def complexity(self) -> QueryComplexity:
+    def complexity(self) -> QueryComplexity | None:
         '''Returns a QueryComplexity object representing the complexity of the query.'''
         main_complexity = self.main_query.complexity()
 
+        if main_complexity is None:
+            return None
+
         for cte in self.ctes:
-            main_complexity += cte.complexity()
+            cte_complexity = cte.complexity()
+            if cte_complexity:
+                main_complexity += cte_complexity
             main_complexity.ctes += 1
 
         return main_complexity

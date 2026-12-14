@@ -26,11 +26,11 @@ def zero_complexity():
         has_distinct=False,
         table_references=0,
         distinct_table_references=0,
-        join_predicates=0,
-        where_predicates=0,
-        where_operators=0,
+        join_and_or=0,
+        where_and_or=0,
+        where_arithmetic_operations=0,
         group_by_columns=0,
-        having_predicates=0,
+        having_and_or=0,
         order_by_columns=0,
         has_limit=False,
         has_offset=False,
@@ -41,8 +41,8 @@ def zero_complexity():
     'ctes', 'set_operations', 'subqueries', 'functions', 'aggregation_functions',
     'window_functions', 'operators', 'distinct_column_references', 'projections',
     'projection_stars', 'projections_operations', 'table_references', 'distinct_table_references',
-    'join_predicates', 'where_predicates', 'where_operators', 'group_by_columns',
-    'having_predicates', 'order_by_columns',
+    'join_and_or', 'where_and_or', 'where_arithmetic_operations', 'group_by_columns',
+    'having_and_or', 'order_by_columns',
 ])
 def test_complexity_adds_counts_without_mutating_operands(zero_complexity, field):
     left = replace(zero_complexity, **{field: 2})
@@ -186,19 +186,29 @@ def test_query_complexity_counts_nested_scalar_subqueries(zero_complexity, inner
     ('x IN (1, 2)', FunctionCounts(predicate=1)),
     ('x BETWEEN 1 AND 2', FunctionCounts(predicate=1)),
     ('EXISTS (SELECT 1)', FunctionCounts(predicate=1)),
-    ('x NOT IN (1, 2)', FunctionCounts(predicate=1, unary=1)),
-    ('-x + 2 * y', FunctionCounts(binary=2, unary=1)),
-    ('x || y', FunctionCounts(binary=1)),
+    ('x NOT IN (1, 2)', FunctionCounts(predicate=1)),
+    ('-x', FunctionCounts()),
+    ('x - -y', FunctionCounts(arithmetic=1)),
+    ('x / y & z ^ w', FunctionCounts(arithmetic=3)),
+    ('x % y', FunctionCounts()),
+    ('SUM(ABS(-x) + CAST(y AS INT)) OVER ()', FunctionCounts(window=1, other=1, arithmetic=1, cast=1)),
+    ('-x + 2 * y', FunctionCounts(arithmetic=2)),
+    ('x || y', FunctionCounts()),
     ('x > 0 AND NOT y = 1 OR z IS NULL', FunctionCounts(
-        connector=2, predicate=3, unary=1,
+        connector=2, predicate=3,
     )),
 ])
 def test_ast_counts_each_operator_in_one_category(sql, expected):
     assert count_functions(parse_one(sql)) == expected
 
 
-def test_ast_counts_mysql_xor_as_an_operator():
-    assert count_functions(parse_one('x XOR y', read='mysql')) == FunctionCounts(binary=1)
+def test_ast_distinguishes_postgres_caret_from_power():
+    expr = parse_one('x ^ POWER(y, 2)', read='postgres')
+    assert count_functions(expr) == FunctionCounts(arithmetic=1, other=1)
+
+
+def test_ast_ignores_mysql_logical_xor():
+    assert count_functions(parse_one('x XOR y', read='mysql')) == FunctionCounts()
 
 
 def test_query_complexity_counts_comparisons_once_per_clause():
@@ -206,28 +216,28 @@ def test_query_complexity_counts_comparisons_once_per_clause():
 
     assert complexity.functions == 0
     assert complexity.operators == 2
-    assert complexity.where_operators == 1
+    assert complexity.where_arithmetic_operations == 1
     assert complexity.projections_operations == 1
 
 
-def test_query_complexity_counts_logical_connectors_as_predicates():
+def test_query_complexity_counts_where_and_or():
     complexity = Query(
         'SELECT id FROM employees WHERE id > 0 AND NOT salary = 0'
     ).complexity()
 
     assert complexity.functions == 0
-    assert complexity.where_predicates == 1
+    assert complexity.where_and_or == 1
     assert complexity.operators == 3
-    assert complexity.where_operators == 3
+    assert complexity.where_arithmetic_operations == 3
 
 
-def test_query_complexity_counts_join_connectors_as_predicates():
+def test_query_complexity_counts_join_and_or():
     complexity = Query('''
         SELECT e.id FROM employees AS e
         JOIN departments AS d ON e.department_id = d.id OR e.backup_department_id = d.id
     ''').complexity()
 
-    assert complexity.join_predicates == 1
+    assert complexity.join_and_or == 1
     assert complexity.operators == 2
 
 
@@ -257,10 +267,10 @@ def test_query_complexity_counts_clauses_and_repeated_references():
     assert complexity.table_references == 2
     assert complexity.distinct_table_references == 2
     assert complexity.distinct_column_references == 3
-    assert complexity.join_predicates == 0
-    assert complexity.where_predicates == 1
+    assert complexity.join_and_or == 0
+    assert complexity.where_and_or == 1
     assert complexity.group_by_columns == 1
-    assert complexity.having_predicates == 1
+    assert complexity.having_and_or == 1
     assert complexity.order_by_columns == 1
 
 
@@ -291,3 +301,28 @@ def test_query_complexity_includes_ctes_and_set_operation_branches(zero_complexi
     )
 
     assert query.complexity() == expected
+
+
+@pytest.mark.parametrize('sources, expected', [
+    ('a', (0, 0, 0, 0, 0)),
+    ('a NATURAL JOIN b NATURAL LEFT JOIN c', (2, 0, 0, 0, 0)),
+    ('a JOIN b ON a.id = b.id INNER JOIN c ON b.id = c.id', (0, 2, 0, 0, 0)),
+    ('a JOIN b USING (id)', (0, 1, 0, 0, 0)),
+    ('a LEFT JOIN b ON a.id = b.id RIGHT OUTER JOIN c ON b.id = c.id', (0, 0, 2, 0, 0)),
+    ('a FULL OUTER JOIN b ON a.id = b.id', (0, 0, 1, 0, 0)),
+    ('a CROSS JOIN b, c', (0, 0, 0, 0, 2)),
+    ('s.a x JOIN t.a y ON x.id = y.id', (0, 1, 0, 0, 0)),
+    ('a x JOIN a y ON x.id = y.id JOIN a z ON z.id = y.id CROSS JOIN b p CROSS JOIN b q',
+     (0, 2, 0, 2, 2)),
+])
+def test_query_complexity_counts_join_types(sources, expected):
+    counts = Query(f'SELECT 1 FROM {sources}').complexity()
+    assert (counts.joins_natural, counts.joins_inner, counts.joins_outer,
+            counts.joins_self, counts.joins_cross) == expected
+
+
+def test_join_counts_are_scoped_to_each_select():
+    counts = Query('SELECT 1 FROM a CROSS JOIN (SELECT 1 FROM a JOIN b ON a.id = b.id) t').complexity()
+    assert counts.joins_inner == 1
+    assert counts.joins_cross == 1
+    assert counts.joins_self == 0

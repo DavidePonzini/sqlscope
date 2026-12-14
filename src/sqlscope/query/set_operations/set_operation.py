@@ -60,7 +60,7 @@ class SetOperation(ABC):
         return []
 
     @abstractmethod
-    def complexity(self) -> QueryComplexity:
+    def complexity(self) -> QueryComplexity | None:
         '''Returns a QueryComplexity object representing the complexity of the query.'''
         pass
     

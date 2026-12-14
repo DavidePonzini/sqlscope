@@ -144,13 +144,21 @@ class BinarySetOperation(SetOperation, ABC):
         except Exception:
             return None
     
-    def complexity(self) -> QueryComplexity:
+    def complexity(self) -> QueryComplexity | None:
         # Combine the complexity of the left and right set operations, and add one for this set operation
 
         left_complexity = self.left.complexity()
         right_complexity = self.right.complexity()
 
-        combined_complexity = left_complexity + right_complexity
+        if left_complexity is not None and right_complexity is not None:
+            combined_complexity = left_complexity + right_complexity
+        elif left_complexity is None and right_complexity is not None:
+            combined_complexity = right_complexity
+        elif right_complexity is None and left_complexity is not None:
+            combined_complexity = left_complexity
+        else:
+            return None
+
         combined_complexity.set_operations += 1
 
         return combined_complexity

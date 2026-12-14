@@ -1,5 +1,6 @@
 '''Utility functions for processing SQL ASTs made with sqlglot.'''
 
+from collections import Counter
 from dataclasses import dataclass
 
 from . import column, function, subquery, table
@@ -75,10 +76,8 @@ class FunctionCounts:
     '''AND and OR connectors.'''
     predicate: int = 0
     '''Comparison operators (=, !=, >, <, IN, LIKE, IS, BETWEEN)'''
-    binary: int = 0
-    '''Other binary operators (arithmetic, concatenation, bitwise operators, XOR).'''
-    unary: int = 0
-    '''Unary operators (NOT, -, ~)'''
+    arithmetic: int = 0
+    '''Arithmetic operators (+, -, *, /, &, ^)'''
     window: int = 0
     '''Window functions (OVER (...) wrapper)'''
     cast: int = 0
@@ -87,15 +86,12 @@ class FunctionCounts:
     '''Other function calls not covered above (e.g., COALESCE, NULLIF, EXTRACT, etc.)'''
 
     @property
-    def operators(self) -> int:
-        return self.predicate + self.binary + self.unary
-
-    @property
     def total(self) -> int:
         return (
             self.aggregation +
             self.connector +
-            self.operators +
+            self.predicate +
+            self.arithmetic +
             self.window +
             self.cast +
             self.other
@@ -119,15 +115,19 @@ def count_functions(expr: exp.Expr) -> FunctionCounts:
     categories = (
         ('connector', (exp.And, exp.Or)),
         ('predicate', exp.Predicate),
+        ('arithmetic', (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.BitwiseAnd, exp.BitwiseXor)),
         ('aggregation', exp.AggFunc),
         ('cast', exp.Cast),
-        ('binary', exp.Binary),
-        ('unary', exp.Unary),
         ('other', exp.Func),
     )
     counts = dict.fromkeys((category for category, _ in categories), 0)
     for node in expr.walk():
-        if id(node) in window_functions:
+        # MySQL logical XOR is also an exp.Func.
+        if id(node) in window_functions or isinstance(node, exp.Xor):
+            continue
+        # PostgreSQL ^ parses as Pow without the source position of a POWER call.
+        if isinstance(node, exp.Pow) and "start" not in node.meta:
+            counts["arithmetic"] += 1
             continue
         for category, node_type in categories:
             if isinstance(node, node_type):
@@ -135,3 +135,43 @@ def count_functions(expr: exp.Expr) -> FunctionCounts:
                 break
 
     return FunctionCounts(window=len(window_functions), **counts)
+
+
+@dataclass
+class JoinCounts:
+    natural: int = 0
+    '''The number of NATURAL JOINs in the query.'''
+
+    inner: int = 0
+    '''The number of INNER JOINs in the query.'''
+    outer: int = 0
+    '''The number of OUTER JOINs in the query.'''
+    self_joins: int = 0
+    '''The number of different tables that are self-joined in the query.'''
+    cross: int = 0
+    '''The number of CROSS JOINs, or comma-separated FROM items, in the query.'''
+
+
+def count_joins(select: exp.Expr) -> JoinCounts:
+    '''Classify joins in one SELECT and count each repeated table once, ignoring aliases.'''
+    counts = JoinCounts()
+    tables = Counter()
+    for node in select.walk(prune=lambda n: n is not select and isinstance(n, exp.Select)):
+        if isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
+            tables[tuple(node.parts)] += 1
+        elif isinstance(node, exp.Join):
+            if node.method == 'NATURAL':
+                counts.natural += 1
+            elif node.kind == 'OUTER' or (node.side in ('LEFT', 'RIGHT', 'FULL') and not node.kind):
+                counts.outer += 1
+            elif node.kind == 'CROSS':
+                counts.cross += 1
+            elif node.kind in ('', 'INNER'):
+                if node.args.get('on') is not None or node.args.get('using'):
+                    counts.inner += 1
+                else:
+                    # SQLGlot represents comma-separated FROM items as conditionless joins.
+                    counts.cross += 1
+
+    counts.self_joins = sum(amount >= 2 for amount in tables.values())
+    return counts

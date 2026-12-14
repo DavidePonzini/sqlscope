@@ -836,49 +836,49 @@ class Select(SetOperation, TokenizedSQL):
 
         return f'{pre}{self.__class__.__name__}("{stripped_sql}" | {output_columns}{ast_status})'
     
-    def complexity(self) -> QueryComplexity:
+    def complexity(self) -> QueryComplexity | None:
         direct_subqueries = [subquery for subquery, _, depth in self.subqueries if depth == 1]
         max_subquery_depth = max((depth for _, _, depth in self.subqueries), default=0)
 
         stripped = self.strip_subqueries()
         
-        if stripped.ast:
-            function_counts = util.ast.count_functions(stripped.ast)
-            functions = function_counts.other
-            aggregation_functions = function_counts.aggregation
-            window_functions = function_counts.window
-            operators = function_counts.operators
+        if not stripped.ast:
+            return None
 
-            distinct_columns = {
-                f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}'
-                for col in stripped.ast.find_all(exp.Column)
-                if not col.is_star
-            }
-            distinct_columns = len(distinct_columns)
+        function_counts = util.ast.count_functions(stripped.ast)
+        functions = function_counts.other
+        aggregation_functions = function_counts.aggregation
+        window_functions = function_counts.window
 
-            projection_stars = sum(col.is_star for col in stripped.ast.expressions)
-            projections = len(stripped.ast.expressions) - projection_stars
-            projection_operations_counts = sum(util.ast.count_functions(col).total for col in stripped.ast.expressions)
-        else:
-            functions = None
-            aggregation_functions = None
-            window_functions = None
-            operators = None
-            distinct_columns = None
-            projection_stars = None
-            projections = sum(not col.is_star for col in self.output.columns)
-            projection_operations_counts = None
+        distinct_columns = {
+            f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}'
+            for col in stripped.ast.find_all(exp.Column)
+            if not col.is_star
+        }
+        distinct_columns = len(distinct_columns)
+
+        projection_stars = sum(col.is_star for col in stripped.ast.expressions)
+        projections = len(stripped.ast.expressions) - projection_stars
+        projection_operations_counts = sum(util.ast.count_functions(col).arithmetic for col in stripped.ast.expressions)
 
         table_references = len(stripped.referenced_tables)
         distinct_table_references = len({ (t.schema_name, t.name) for t in stripped.referenced_tables })
 
-        join_predicates = sum(util.ast.count_functions(cond).connector for cond in stripped.get_join_conditions())
-        
+        joins = util.ast.count_joins(stripped.ast)
+        conditions = stripped.get_join_conditions()
+        join_operations = [util.ast.count_functions(condition) for condition in conditions]
+        join_equalities = sum(1 for condition in conditions for _ in condition.find_all(exp.EQ))
+        join_inequalities = sum(1 for condition in conditions for _ in condition.find_all(exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE))
+        join_subqueries = sum(depth == 1 and any(c in clause for c in ('ON', 'JOIN', 'FROM')) for _, clause, depth in self.subqueries)
+
         where_counts = util.ast.count_functions(stripped.where) if stripped.where else None
-        where_predicates = where_counts.connector if where_counts else 0
-        where_operators = where_counts.operators if where_counts else 0
+        where_and_or = where_counts.connector if where_counts else 0
+        where_arithmetic_operations = where_counts.arithmetic if where_counts else 0
+        where_equalities = sum(1 for _ in stripped.where.find_all(exp.EQ)) if stripped.where else 0
+        where_inequalities = sum(1 for _ in stripped.where.find_all(exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)) if stripped.where else 0
+
         group_by_columns = len(stripped.group_by)
-        having_predicates = util.ast.count_functions(stripped.having).connector if stripped.having else 0
+        having_and_or = util.ast.count_functions(stripped.having).connector if stripped.having else 0
         order_by_columns = len(stripped.order_by)
 
         result = QueryComplexity(
@@ -889,19 +889,29 @@ class Select(SetOperation, TokenizedSQL):
             functions=functions,
             aggregation_functions=aggregation_functions,
             window_functions=window_functions,
-            operators=operators,
             distinct_column_references=distinct_columns,
             projections=projections,
             projection_stars=projection_stars,
             projections_operations=projection_operations_counts,
-            has_distinct=self.distinct,
+            has_distinct=stripped.distinct,
             table_references=table_references,
             distinct_table_references=distinct_table_references,
-            join_predicates=join_predicates,
-            where_predicates=where_predicates,
-            where_operators=where_operators,
+            join_and_or=sum(count.connector for count in join_operations),
+            joins_arithmetic_operations=sum(count.arithmetic for count in join_operations),
+            joins_equalities=join_equalities,
+            joins_inequalities=join_inequalities,
+            joins_natural=joins.natural,
+            joins_inner=joins.inner,
+            joins_outer=joins.outer,
+            joins_self=joins.self_joins,
+            joins_cross=joins.cross,
+            join_subqueries=join_subqueries,
+            where_and_or=where_and_or,
+            where_arithmetic_operations=where_arithmetic_operations,
+            where_equalities=where_equalities,
+            where_inequalities=where_inequalities,
             group_by_columns=group_by_columns,
-            having_predicates=having_predicates,
+            having_and_or=having_and_or,
             order_by_columns=order_by_columns,
             has_limit=self.limit is not None,
             has_offset=self.offset is not None,
@@ -909,7 +919,9 @@ class Select(SetOperation, TokenizedSQL):
 
         # Each direct subquery accounts for its own descendants.
         for subquery in direct_subqueries:
-            result += subquery.complexity()
+            subquery_complexity = subquery.complexity()
+            if subquery_complexity:
+                result += subquery_complexity
 
         return result
     # endregion

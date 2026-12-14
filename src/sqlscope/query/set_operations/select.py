@@ -54,6 +54,8 @@ class Select(SetOperation, TokenizedSQL):
         # Initialize cached properties
         self._subqueries: list[tuple[Select, str, int]] | None = None
         self._referenced_tables: list[Table] | None = None
+        self._lateral_scopes: list[list[Table]] = []
+        self._local_table_count = 0
         self._all_constraints: list[Constraint] | None = None
         self._output_table: Table | None = None # half-computed output table, missing constraints
         self._output: Table | None = None       # fully computed output table with constraints
@@ -80,23 +82,33 @@ class Select(SetOperation, TokenizedSQL):
 
     def _resolve_from_expression(self, expr: exp.Expr, visible_tables: list[Table]) -> Table | None:
         '''Resolves a FROM/JOIN expression into the table it contributes to this query scope.'''
-        if isinstance(expr, exp.Subquery):
-            table_name_out = util.ast.subquery.get_name(expr)
-
+        lateral = isinstance(expr, exp.Lateral)
+        source = expr.this if lateral else expr
+        if isinstance(source, exp.Subquery):
+            scope = visible_tables if lateral else self.visible_parent_tables
             updated_catalog = self.catalog.copy()
-            self._add_tables_to_catalog(updated_catalog, visible_tables)
-
-            subquery_sql = expr.this.sql()
+            self._add_tables_to_catalog(updated_catalog, scope)
             subquery = Select(
-                subquery_sql,
+                source.this.sql(),
                 catalog=updated_catalog,
                 search_path=self.search_path,
+                dialect=self.dialect,
                 parent_query=self,
-                visible_parent_tables=visible_tables,
+                visible_parent_tables=scope,
             )
             output = subquery.output
-            output.name = table_name_out
+            output.name = util.ast.subquery.get_name(expr)
+            alias = expr.args.get('alias')
+            if alias:
+                for column, identifier in zip(output.columns, alias.args.get('columns') or []):
+                    column.name = identifier.name if identifier.quoted else identifier.name.lower()
             return output
+
+        if lateral and isinstance(source, exp.Identifier):
+            # A stripped LATERAL subquery retains its wrapper and outer alias.
+            source = exp.Table(this=source.copy())
+            source.set('alias', expr.args.get('alias').copy() if expr.args.get('alias') else None)
+            expr = source
 
         if isinstance(expr, exp.Table):
             schema_name = util.ast.table.get_schema(expr) or self.search_path
@@ -116,54 +128,28 @@ class Select(SetOperation, TokenizedSQL):
 
         return None
 
-    def _get_from_scope_prefixes(self) -> list[list[Table]]:
-        '''Returns the visible table scope before each direct subquery in FROM/JOIN order.'''
+    def _get_referenced_tables(self) -> list[Table]:
+        """Resolve local sources in order, recording each lateral input scope."""
         if not self.ast:
             return []
 
-        visible_tables = deepcopy(self.visible_parent_tables)
-        scopes: list[list[Table]] = []
-
+        sources = []
         from_expr = self.ast.args.get('from_')
-        from_items: list[exp.Expr] = []
         if from_expr:
-            from_items.append(from_expr.this)
-        from_items.extend(join.this for join in self.ast.args.get('joins', []))
+            sources.append(from_expr.this)
+        sources.extend(join.this for join in self.ast.args.get('joins', []))
 
-        for expr in from_items:
-            if isinstance(expr, exp.Subquery):
-                scopes.append(deepcopy(visible_tables))
-
-            table = self._resolve_from_expression(expr, visible_tables)
+        local: list[Table] = []
+        for source in sources:
+            # Local aliases take precedence over names inherited from outer levels.
+            visible = local + [outer for outer in self.visible_parent_tables
+                               if not any(t.name == outer.name for t in local)]
+            if isinstance(source, exp.Lateral) and isinstance(source.this, exp.Subquery):
+                self._lateral_scopes.append(visible)
+            table = self._resolve_from_expression(source, visible)
             if table is not None:
-                visible_tables.append(table)
-
-        return scopes
-
-    def _get_referenced_tables(self) -> list[Table]:
-        '''Extracts referenced tables from the SQL query and returns them as a Catalog object.'''
-
-        result: list[Table] = []
-
-        if not self.ast:
-            return result
-
-        visible_tables = deepcopy(self.visible_parent_tables)
-        from_expr = self.ast.args.get('from_')
-
-        if from_expr:
-            table = self._resolve_from_expression(from_expr.this, visible_tables)
-            if table is not None:
-                result.append(table)
-                visible_tables.append(table)
-            
-        for join in self.ast.args.get('joins', []):
-            table = self._resolve_from_expression(join.this, visible_tables)
-            if table is not None:
-                result.append(table)
-                visible_tables.append(table)
-
-        return result
+                local.append(table)
+        return local
 
     def _get_output_table(self) -> Table:
         '''
@@ -191,8 +177,8 @@ class Select(SetOperation, TokenizedSQL):
                 return name
 
             def add_star() -> None:
-                '''Expand SELECT * by adding all columns from all referenced tables.'''
-                for idx, table in enumerate(self.referenced_tables):
+                '''Expand SELECT * over local sources only.'''
+                for idx, table in enumerate(self.referenced_tables[:self._local_table_count]):
                     for col in table.columns:
                         result.add_column(
                             name=col.name,
@@ -203,6 +189,27 @@ class Select(SetOperation, TokenizedSQL):
                             is_star=True,
                         )
 
+            def add_source_column(column: exp.Column, name: str, table_idx: int | None) -> None:
+                # A separately parsed correlated SELECT has no local FROM entry
+                # for its parent columns, so SQLGlot may leave the type unknown.
+                real_name = util.ast.column.get_real_name(column)
+                if table_idx is not None and column.type.this == exp.DataType.Type.UNKNOWN:
+                    source = self.referenced_tables[table_idx]
+                    if source.has_column(real_name):
+                        original = source[real_name]
+                        result.add_column(
+                            name=name, real_name=real_name, table_idx=table_idx,
+                            column_type=original.column_type, is_nullable=original.is_nullable,
+                            is_constant=original.is_constant,
+                        )
+                        return
+                res_type = get_type(column, catalog=self.catalog, search_path=self.search_path)
+                result.add_column(
+                    name=name, real_name=real_name, table_idx=table_idx,
+                    column_type=res_type.data_type_str, is_nullable=res_type.nullable,
+                    is_constant=res_type.constant,
+                )
+
             def add_alias(column: exp.Alias) -> None:
                 '''Add an expression with an explicit alias (e.g. SELECT expr AS alias).'''
                 alias = column.args['alias']
@@ -210,9 +217,8 @@ class Select(SetOperation, TokenizedSQL):
                 real_name = None
 
                 if isinstance(column.this, exp.Column):
-                    # If the aliased expression is a column, resolve its table index
-                    real_name = util.ast.column.get_real_name(column.this)
-                    table_idx = self.get_table_idx_for_column(column.this)
+                    add_source_column(column.this, name, self.get_table_idx_for_column(column.this))
+                    return
                 elif isinstance(column.this, exp.Subquery):
                     # If the aliased expression is a subquery, resolve its output columns
                     subq = Select(util.sql.remove_parentheses(column.this.sql()), catalog=self.catalog, search_path=self.search_path)
@@ -260,16 +266,7 @@ class Select(SetOperation, TokenizedSQL):
                 '''Add a column reference (SELECT column or table.column).'''
                 col_name = column.alias_or_name
                 name = col_name if column.this.quoted else col_name.lower()
-                table_idx = self.get_table_idx_for_column(column)
-                res_type = get_type(column, catalog=self.catalog, search_path=self.search_path)
-                
-                result.add_column(
-                    name=name,
-                    table_idx=table_idx,
-                    column_type=res_type.data_type_str,
-                    is_nullable=res_type.nullable,
-                    is_constant=res_type.constant
-                )
+                add_source_column(column, name, self.get_table_idx_for_column(column))
 
             def add_subquery(column: exp.Subquery) -> None:
                 '''Add a column derived from a subquery expression (SELECT (SELECT ...)).'''
@@ -555,28 +552,22 @@ class Select(SetOperation, TokenizedSQL):
         if self._subqueries is None:
             self._subqueries = []
             subquery_sqls = extractors.extract_subqueries_tokens(self.sql)
-            from_scopes = iter(self._get_from_scope_prefixes())
+            if not subquery_sqls:
+                return self._subqueries
+            parent_tables = self.referenced_tables
+            lateral_scopes = iter(self._lateral_scopes)
 
             for subquery_sql, clause, depth in subquery_sqls:
+                if depth != 1:
+                    # Each child resolves its own nested scopes below.
+                    continue
                 updated_catalog = self.catalog.copy()
-                if 'FROM' in clause or 'JOIN' in clause:
-                    if 'TABLE_EXPRESSION' in clause and 'LATERAL' not in clause:
-                        # go up the parent chain until we find a query that is not a FROM/JOIN subquery, and use its visible tables
-                        # if we reach the top without finding such a query, use an empty list
-                        visible_tables = []
-
-                        aux = self
-                        while aux is not None and aux.subquery_clause:
-                            if 'FROM' in aux.subquery_clause or 'JOIN' in aux.subquery_clause:
-                                aux = aux.parent_query
-                                continue
-                            if aux.parent_query is not None:
-                                visible_tables = aux.parent_query.referenced_tables
-                            break
-                    else:
-                        visible_tables = next(from_scopes, [])
+                if 'LATERAL' in clause:
+                    visible_tables = next(lateral_scopes, [])
+                elif 'TABLE_EXPRESSION' in clause:
+                    visible_tables = self.visible_parent_tables
                 else:
-                    visible_tables = self.referenced_tables
+                    visible_tables = parent_tables
 
                 self._add_tables_to_catalog(updated_catalog, visible_tables)
                 subquery = Select(
@@ -585,9 +576,13 @@ class Select(SetOperation, TokenizedSQL):
                     search_path=self.search_path,
                     parent_query=self,
                     visible_parent_tables=visible_tables,
+                    dialect=self.dialect,
                     subquery_clause=clause
                 )
                 self._subqueries.append((subquery, clause, depth))
+                self._subqueries.extend(
+                    (child, context, level + 1) for child, context, level in subquery.subqueries
+                )
     
         return self._subqueries
 
@@ -602,6 +597,7 @@ class Select(SetOperation, TokenizedSQL):
     def referenced_tables(self) -> list[Table]:
         if self._referenced_tables is None:
             self._referenced_tables = self._get_referenced_tables()
+            self._local_table_count = len(self._referenced_tables)
             for table in self.visible_parent_tables:
                 if not any(t.name == table.name and t.schema_name == table.schema_name for t in self._referenced_tables):
                     self._referenced_tables.append(deepcopy(table))
@@ -956,7 +952,7 @@ class Select(SetOperation, TokenizedSQL):
         projections = len(stripped.ast.expressions) - projection_stars
         projection_operations_counts = sum(util.ast.count_functions(col).arithmetic for col in stripped.ast.expressions)
 
-        table_references = len(stripped.referenced_tables)
+        table_references = len(sources)
         groups = list(stripped._condition_groups())
         pairs = {
             pair for conditions, _ in groups for condition in conditions

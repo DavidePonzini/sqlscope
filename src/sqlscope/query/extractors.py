@@ -78,6 +78,10 @@ def extract_subqueries_tokens(sql: str) -> list[tuple[str, str, int]]:
     parsed = sqlparse.parse(sql)
     results: list[tuple[str, str, int]] = []
 
+    # sqlparse may group LATERAL with the preceding comma-separated item.
+    # Match the opening parenthesis in token order, independently of grouping.
+    source_clauses: dict[sqlparse.sql.Token, str] = {}
+
     def _has_select_inside(group: TokenList) -> bool:
         flattened = [
             (t.ttype, t.value) for t in group.flatten()
@@ -118,7 +122,8 @@ def extract_subqueries_tokens(sql: str) -> list[tuple[str, str, int]]:
                 if isinstance(tok, Parenthesis) and _has_select_inside(tok):
                     inner = TokenList(tok.tokens[1:-1])
                     subq_depth = depth + 1
-                    results.append((inner.value, current_clause or 'UNKNOWN', subq_depth))
+                    clause = source_clauses.get(tok.tokens[0], current_clause or 'UNKNOWN')
+                    results.append((inner.value, clause, subq_depth))
 
                     _walk(inner, depth=subq_depth)
                 else:
@@ -126,6 +131,28 @@ def extract_subqueries_tokens(sql: str) -> list[tuple[str, str, int]]:
                     _walk(tok, current_clause=current_clause, depth=depth)
 
     for stmt in parsed:
+        # A comma after JOIN ... ON starts a new FROM item. Track FROM
+        # separately at each nesting level so scalar subqueries stay scalar.
+        in_from = [False]
+        previous = before_previous = ''
+        for token in stmt.flatten():
+            if token.is_whitespace or token.ttype in sqlparse.tokens.Comment:
+                continue
+            word = token.normalized.upper()
+            if word == '(':
+                if previous == 'LATERAL':
+                    source = before_previous if before_previous.endswith('JOIN') else 'FROM'
+                    source_clauses[token] = f'{source} - LATERAL TABLE_EXPRESSION'
+                elif previous == ',' and in_from[-1]:
+                    source_clauses[token] = 'FROM - TABLE_EXPRESSION'
+                in_from.append(False)
+            elif word == ')' and len(in_from) > 1:
+                in_from.pop()
+            elif word == 'FROM':
+                in_from[-1] = True
+            elif word in ('SELECT', 'WHERE', 'GROUP BY', 'HAVING', 'ORDER BY', 'LIMIT', 'OFFSET', 'QUALIFY'):
+                in_from[-1] = False
+            before_previous, previous = previous, word
         _walk(stmt)
 
     return results

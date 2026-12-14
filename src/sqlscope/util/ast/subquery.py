@@ -4,7 +4,7 @@ import sqlglot.optimizer.normalize
 from sqlglot import exp
 from copy import deepcopy
 
-def get_name(subquery: exp.Subquery) -> str:
+def get_name(subquery: exp.Subquery | exp.Lateral) -> str:
     '''Returns the subquery name or alias, in lowercase if unquoted.'''
     
     if subquery.args.get('alias'):

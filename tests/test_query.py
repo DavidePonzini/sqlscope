@@ -263,7 +263,6 @@ def test_from_subquery_scope_is_left_to_right():
     assert {table.name for table in sq1.referenced_tables} == set()
     assert {table.name for table in sq2.referenced_tables} == {'s'}
 
-@pytest.mark.xfail(reason="Not yet implemented")
 def test_from_subquery_scope_is_left_to_right_lateral():
     catalog_db = load_catalog('datasets/catalogs/miedema.json')
     sql = '''
@@ -566,3 +565,113 @@ def test_output_columns_source(sql, schema, expected):
     for col in expected:
         assert col in output_source
 # endregion
+
+
+@pytest.mark.parametrize('join, suffix', [
+    (',', ''), ('CROSS JOIN', ''), ('JOIN', ' ON TRUE'),
+    ('INNER JOIN', ' ON TRUE'), ('LEFT JOIN', ' ON TRUE'),
+])
+def test_lateral_source_sees_only_preceding_aliases(join, suffix):
+    query = Query(f'''
+        SELECT derived.* FROM customer AS c
+        {join} LATERAL (SELECT c.cid AS key_id) AS derived{suffix}
+        CROSS JOIN store AS later
+    ''', catalog=load_catalog('datasets/catalogs/miedema.json'), search_path='miedema')
+    outer = query.main_query
+    [(child, clause, depth)] = outer.subqueries
+    assert depth == 1
+    assert 'LATERAL' in clause
+    assert [t.name for t in child.referenced_tables] == ['c']
+    assert [t.name for t in outer.referenced_tables] == ['c', 'derived', 'later']
+    assert child.output.columns[0].table_idx == 0
+    assert child.output.columns[0].column_type == outer.referenced_tables[0]['cid'].column_type
+    assert [col.name for col in outer.output.columns] == ['key_id']
+    assert [t.name for t in outer.strip_subqueries().referenced_tables] == ['c', 'derived', 'later']
+    counts = query.complexity()
+    assert counts.from_subqueries == counts.subqueries == 1
+    assert counts.table_references == 3
+
+
+def test_lateral_preserves_quoted_table_and_column_aliases():
+    outer = Query('''
+        SELECT * FROM (SELECT 1 AS n) first_source
+        CROSS JOIN LATERAL (SELECT first_source.n) AS "Next"("Value")
+        CROSS JOIN LATERAL (SELECT "Next"."Value" AS last_value) final_source
+    ''').main_query
+    first, second, third = outer.referenced_tables
+    assert [first.name, second.name, third.name] == ['first_source', 'Next', 'final_source']
+    assert [col.name for col in second.columns] == ['Value']
+    assert third.columns[0].table_idx == 1
+    assert third.columns[0].column_type == first.columns[0].column_type == 'int'
+
+
+def test_mixed_lateral_and_ordinary_sources_do_not_share_visibility():
+    outer = Query('''
+        SELECT * FROM base b,
+        (SELECT 1 AS n) a,
+        LATERAL (SELECT a.n AS n) x,
+        (SELECT 2 AS n) y,
+        LATERAL (SELECT x.n, y.n) z
+    ''').main_query
+    assert [[t.name for t in child.referenced_tables] for child, _, _ in outer.subqueries] == [
+        [], ['b', 'a'], [], ['b', 'a', 'x', 'y'],
+    ]
+
+
+def test_nested_lateral_scopes_do_not_consume_sibling_sources():
+    outer = Query('''
+        SELECT * FROM a,
+        LATERAL (SELECT nested.k FROM b CROSS JOIN LATERAL (SELECT a.id AS k) nested) x,
+        LATERAL (SELECT x.k) y
+    ''').main_query
+    (first, _, d1), (nested, _, d2), (last, _, d3) = outer.subqueries
+    assert (d1, d2, d3) == (1, 2, 1)
+    assert nested.parent_query is first
+    assert {t.name for t in nested.referenced_tables} == {'a', 'b'}
+    assert {t.name for t in last.referenced_tables} == {'a', 'x'}
+    assert [q.sql for q in outer.selects] == [outer.sql, first.sql, nested.sql, last.sql]
+
+
+def test_lateral_local_alias_shadows_outer_table():
+    outer = Query('''
+        SELECT * FROM customer c,
+        LATERAL (SELECT c.sid FROM store c) x
+    ''', catalog=load_catalog('datasets/catalogs/miedema.json'), search_path='miedema').main_query
+    [(child, _, _)] = outer.subqueries
+    assert [t.real_name for t in child.referenced_tables] == ['store']
+    assert child.output.columns[0].table_idx == 0
+
+
+def test_lateral_unqualified_star_only_expands_local_tables():
+    outer = Query('''
+        SELECT * FROM customer c, LATERAL (SELECT * FROM store s) x
+    ''', catalog=load_catalog('datasets/catalogs/miedema.json'), search_path='miedema').main_query
+    [(child, _, _)] = outer.subqueries
+    assert [col.name for col in child.output.columns] == [col.name for col in child.referenced_tables[0].columns]
+
+
+def test_first_lateral_source_has_no_later_tables():
+    outer = Query('SELECT * FROM LATERAL (SELECT 1 AS id) x, t').main_query
+    [(child, _, _)] = outer.subqueries
+    assert child.referenced_tables == []
+    assert [t.name for t in outer.referenced_tables] == ['x', 't']
+
+
+def test_ordinary_source_after_lateral_join_condition_is_not_correlated():
+    outer = Query('''
+        SELECT * FROM t JOIN LATERAL (SELECT t.id AS id) x ON TRUE,
+        (SELECT 2 AS id) y, LATERAL (SELECT y.id) z
+    ''').main_query
+    assert [[t.name for t in child.referenced_tables] for child, _, _ in outer.subqueries] == [
+        ['t'], [], ['t', 'x', 'y'],
+    ]
+
+
+def test_scalar_subquery_in_lateral_select_inherits_its_scope():
+    outer = Query('''
+        SELECT * FROM t, LATERAL (SELECT 1 AS k, (SELECT t.id) AS id) x, later
+    ''').main_query
+    (child, _, _), (scalar, clause, depth) = outer.subqueries
+    assert scalar.parent_query is child
+    assert (clause, depth) == ('SELECT', 2)
+    assert [t.name for t in scalar.referenced_tables] == ['t']

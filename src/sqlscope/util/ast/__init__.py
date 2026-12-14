@@ -122,6 +122,9 @@ def count_functions(expr: exp.Expr) -> FunctionCounts:
     )
     counts = dict.fromkeys((category for category, _ in categories), 0)
     for node in expr.walk():
+        # SQLGlot represents each WHEN branch as an internal IF.
+        if isinstance(node, exp.If) and isinstance(node.parent, exp.Case) and node.arg_key == 'ifs':
+            continue
         # MySQL logical XOR is also an exp.Func.
         if id(node) in window_functions or isinstance(node, exp.Xor):
             continue
@@ -149,29 +152,66 @@ class JoinCounts:
     self_joins: int = 0
     '''The number of different tables that are self-joined in the query.'''
     cross: int = 0
-    '''The number of CROSS JOINs, or comma-separated FROM items, in the query.'''
+    '''The number of remaining Cartesian products.'''
+    distinct_tables: int = 0
 
 
-def count_joins(select: exp.Expr) -> JoinCounts:
+def _is_cartesian(join: exp.Join) -> bool:
+    if join.kind == 'CROSS':
+        return True
+    if join.side or join.method or join.kind not in ('', 'INNER') or join.args.get('using'):
+        return False
+    on = join.args.get('on')
+    return on is None or on.unnest() == exp.true()
+
+
+def count_joins(
+    select: exp.Expr,
+    table_pairs: set[tuple[int, int]] | None = None,
+    default_schema: str = '',
+) -> JoinCounts:
     '''Classify joins in one SELECT and count each repeated table once, ignoring aliases.'''
     counts = JoinCounts()
     tables = Counter()
     for node in select.walk(prune=lambda n: n is not select and isinstance(n, exp.Select)):
         if isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
-            tables[tuple(node.parts)] += 1
+            identity = table.identity(node, default_schema)
+            tables[identity] += 1
         elif isinstance(node, exp.Join):
             if node.method == 'NATURAL':
                 counts.natural += 1
             elif node.kind == 'OUTER' or (node.side in ('LEFT', 'RIGHT', 'FULL') and not node.kind):
                 counts.outer += 1
-            elif node.kind == 'CROSS':
+            elif _is_cartesian(node):
                 counts.cross += 1
             elif node.kind in ('', 'INNER'):
-                if node.args.get('on') is not None or node.args.get('using'):
-                    counts.inner += 1
-                else:
-                    # SQLGlot represents comma-separated FROM items as conditionless joins.
-                    counts.cross += 1
+                counts.inner += 1
 
+    if counts.cross and table_pairs:
+        # Each connected group of sources contributes one side of a Cartesian product.
+        # Multiple predicates between the same groups must not consume extra joins.
+        groups = [{0}]
+        for index, join in enumerate(select.args.get('joins', []), start=1):
+            if _is_cartesian(join):
+                groups.append({index})
+            else:
+                # A qualified join already contributes one non-Cartesian edge.
+                left = next((min(a, b) for a, b in table_pairs if max(a, b) == index), index - 1)
+                groups[left].add(index)
+                groups.append(groups[left])
+
+        for a, b in table_pairs:
+            if max(a, b) >= len(groups):  # Correlated reference to an outer SELECT.
+                continue
+            left, right = groups[a], groups[b]
+            if left is right:
+                continue
+            left.update(right)
+            for index in right:
+                groups[index] = left
+            counts.cross -= 1
+            counts.inner += 1
+
+    counts.distinct_tables = len(tables)
     counts.self_joins = sum(amount >= 2 for amount in tables.values())
     return counts

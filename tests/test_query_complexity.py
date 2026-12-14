@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
 from sqlglot import parse_one
@@ -10,39 +10,15 @@ from sqlscope.util.ast import FunctionCounts, count_functions
 
 @pytest.fixture
 def zero_complexity():
-    return QueryComplexity(
-        ctes=0,
-        set_operations=0,
-        subqueries=0,
-        max_subquery_depth=0,
-        functions=0,
-        aggregation_functions=0,
-        window_functions=0,
-        operators=0,
-        distinct_column_references=0,
-        projections=0,
-        projection_stars=0,
-        projections_operations=0,
-        has_distinct=False,
-        table_references=0,
-        distinct_table_references=0,
-        join_and_or=0,
-        where_and_or=0,
-        where_arithmetic_operations=0,
-        group_by_columns=0,
-        having_and_or=0,
-        order_by_columns=0,
-        has_limit=False,
-        has_offset=False,
-    )
+    return QueryComplexity(**{
+        field.name: False if field.type is bool else 0
+        for field in fields(QueryComplexity)
+    })
 
 
 @pytest.mark.parametrize('field', [
-    'ctes', 'set_operations', 'subqueries', 'functions', 'aggregation_functions',
-    'window_functions', 'operators', 'distinct_column_references', 'projections',
-    'projection_stars', 'projections_operations', 'table_references', 'distinct_table_references',
-    'join_and_or', 'where_and_or', 'where_arithmetic_operations', 'group_by_columns',
-    'having_and_or', 'order_by_columns',
+    field.name for field in fields(QueryComplexity)
+    if field.type is int and field.name != 'max_subquery_depth'
 ])
 def test_complexity_adds_counts_without_mutating_operands(zero_complexity, field):
     left = replace(zero_complexity, **{field: 2})
@@ -53,17 +29,9 @@ def test_complexity_adds_counts_without_mutating_operands(zero_complexity, field
     assert right == replace(zero_complexity, **{field: 3})
 
 
-@pytest.mark.parametrize('field', [
-    'functions', 'aggregation_functions', 'window_functions', 'operators',
-    'distinct_column_references', 'projection_stars', 'projections_operations',
-])
-def test_complexity_preserves_known_counts_when_combining_with_missing_counts(zero_complexity, field):
-    missing = replace(zero_complexity, **{field: None})
-    known = replace(zero_complexity, **{field: 4})
-
-    assert missing + known == known
-    assert known + missing == known
-    assert missing + missing == missing
+def test_zero_complexity_is_additive_identity(zero_complexity):
+    counts = Query('SELECT a.x + 1 FROM a JOIN b ON a.id = b.id WHERE b.y > 0').complexity()
+    assert counts + zero_complexity == zero_complexity + counts == counts
 
 
 def test_complexity_combines_depth_and_clause_flags(zero_complexity):
@@ -108,7 +76,6 @@ def test_query_complexity_counts_function_types(zero_complexity):
         window_functions=1,
         distinct_column_references=1,
         projections=3,
-        projections_operations=3,
         table_references=1,
         distinct_table_references=1,
     )
@@ -127,7 +94,7 @@ def test_query_complexity_counts_windowed_aggregate_and_its_argument():
     assert complexity.window_functions == 1
 
 
-def test_query_complexity_counts_each_projection_operation_once():
+def test_query_complexity_counts_only_arithmetic_in_projection_operations():
     complexity = Query('''
         SELECT CORR(x, y), CORR(x, y) OVER (),
                CAST(ABS(x) AS INT) + 1 > 2 AND NOT y IS NULL
@@ -136,9 +103,8 @@ def test_query_complexity_counts_each_projection_operation_once():
 
     assert complexity.aggregation_functions == 1
     assert complexity.window_functions == 1
-    assert complexity.functions == 1
-    assert complexity.operators == 4
-    assert complexity.projections_operations == 9
+    assert complexity.functions == 2
+    assert complexity.projections_operations == 1
 
 
 def test_query_complexity_includes_a_scalar_subquery(zero_complexity):
@@ -211,13 +177,13 @@ def test_ast_ignores_mysql_logical_xor():
     assert count_functions(parse_one('x XOR y', read='mysql')) == FunctionCounts()
 
 
-def test_query_complexity_counts_comparisons_once_per_clause():
+def test_query_complexity_excludes_comparisons_from_arithmetic():
     complexity = Query('SELECT 1 > 2 FROM employees WHERE id > 0').complexity()
 
     assert complexity.functions == 0
-    assert complexity.operators == 2
-    assert complexity.where_arithmetic_operations == 1
-    assert complexity.projections_operations == 1
+    assert complexity.where_inequalities == 1
+    assert complexity.where_arithmetic_operations == 0
+    assert complexity.projections_operations == 0
 
 
 def test_query_complexity_counts_where_and_or():
@@ -227,18 +193,21 @@ def test_query_complexity_counts_where_and_or():
 
     assert complexity.functions == 0
     assert complexity.where_and_or == 1
-    assert complexity.operators == 3
-    assert complexity.where_arithmetic_operations == 3
+    assert complexity.where_equalities == 1
+    assert complexity.where_inequalities == 1
+    assert complexity.where_arithmetic_operations == 0
 
 
-def test_query_complexity_counts_join_and_or():
+def test_join_disjunction_counts_as_one_where_condition():
     complexity = Query('''
         SELECT e.id FROM employees AS e
         JOIN departments AS d ON e.department_id = d.id OR e.backup_department_id = d.id
     ''').complexity()
 
-    assert complexity.join_and_or == 1
-    assert complexity.operators == 2
+    assert complexity.join_and_or == 0
+    assert complexity.joins_equalities == 0
+    assert complexity.where_and_or == 1
+    assert complexity.where_equalities == 2
 
 
 def test_query_complexity_counts_sibling_subqueries_at_the_same_depth():
@@ -326,3 +295,263 @@ def test_join_counts_are_scoped_to_each_select():
     assert counts.joins_inner == 1
     assert counts.joins_cross == 1
     assert counts.joins_self == 0
+    assert counts.from_subqueries == 1
+
+
+@pytest.mark.parametrize('source', ['t1, t2 WHERE', 't1 JOIN t2 ON'])
+def test_conditions_classified_independently_of_clause(source):
+    query = Query(f'''
+        SELECT 1 FROM {source} t1.x > t2.y AND t1.id = t2.id
+            AND t1.x = t1.y AND t2.y + 1 < 10
+            AND (t1.a = t2.a OR t1.b = t2.b)
+    ''')
+    select = query.main_query.selects[0]
+    assert [c.sql() for c in select.get_join_conditions()] == ['t1.x > t2.y', 't1.id = t2.id']
+    assert [c.sql() for c in select.get_where_conditions()] == [
+        't1.x = t1.y', 't2.y + 1 < 10', 't1.a = t2.a OR t1.b = t2.b',
+    ]
+    assert [(a.sql(), b.sql()) for a, b in select.get_join_equalities()] == [('t1.id', 't2.id')]
+
+    counts = query.complexity()
+    assert counts.join_and_or == 1
+    assert counts.joins_equalities == counts.joins_inequalities == 1
+    assert counts.joins_arithmetic_operations == 0
+    assert counts.where_and_or == 3
+    assert counts.where_equalities == 3
+    assert counts.where_inequalities == counts.where_arithmetic_operations == 1
+
+
+def test_self_join_conditions_and_filters_from_both_clauses():
+    query = Query('''
+        SELECT 1 FROM employees e JOIN employees m
+        ON e.manager_id = m.id AND m.active = 1
+        WHERE e.salary + 5 > m.salary AND e.id = e.id
+    ''')
+    select = query.main_query.selects[0]
+    assert [c.sql() for c in select.get_join_conditions()] == [
+        'e.manager_id = m.id', 'e.salary + 5 > m.salary',
+    ]
+    assert [c.sql() for c in select.get_where_conditions()] == ['m.active = 1', 'e.id = e.id']
+    counts = query.complexity()
+    assert counts.joins_arithmetic_operations == 1
+    assert counts.where_arithmetic_operations == 0
+    assert counts.where_equalities == 2
+
+
+@pytest.mark.parametrize('sources, inner, cross', [
+    ('a, b WHERE a.x > b.y', 1, 0),
+    ('a CROSS JOIN b WHERE a.x = b.y', 1, 0),
+    ('a, b WHERE a.x = 1 OR a.x = b.y', 0, 1),
+    ('a, b, c WHERE a.x = b.x AND a.y = b.y', 1, 1),
+    ('a, b, c WHERE a.x = c.x AND b.y = c.y', 2, 0),
+    ('a, b JOIN c ON b.id = c.id WHERE a.x = c.x', 2, 0),
+])
+def test_cartesian_products_account_for_join_conditions(sources, inner, cross):
+    counts = Query(f'SELECT 1 FROM {sources}').complexity()
+    assert (counts.joins_inner, counts.joins_cross) == (inner, cross)
+
+
+def test_connectors_do_not_span_clauses():
+    counts = Query('''
+        SELECT 1 FROM a JOIN b ON a.id = b.id AND b.x = 1
+        JOIN c ON b.id = c.id AND c.x = 2 WHERE a.x = 3
+    ''').complexity()
+    assert counts.join_and_or == counts.where_and_or == 0
+    assert counts.joins_equalities == 2
+    assert counts.where_equalities == 3
+
+
+def test_distinct_tables_ignore_aliases_and_preserve_schema():
+    counts = Query('SELECT 1 FROM s.t a, s.t b, other.t c').complexity()
+    assert counts.table_references == 3
+    assert counts.distinct_table_references == 2
+    assert counts.joins_self == 1
+
+
+def test_from_subqueries_exclude_scalar_comparisons():
+    counts = Query('''
+        SELECT * FROM (SELECT 1 AS id) a JOIN (SELECT 2 AS id) b ON a.id = b.id
+        WHERE a.id = (SELECT 3)
+    ''').complexity()
+    assert counts.subqueries == 3
+    assert counts.from_subqueries == 2
+
+
+def test_schema_qualified_columns_distinguish_same_named_tables():
+    counts = Query('SELECT 1 FROM s.t, r.t WHERE s.t.id = r.t.id').complexity()
+    assert counts.distinct_column_references == counts.distinct_table_references == 2
+    assert counts.joins_inner == counts.joins_equalities == 1
+    assert counts.joins_cross == counts.joins_self == counts.where_equalities == 0
+
+
+def test_disjunction_preserves_original_operations():
+    counts = Query('SELECT 1 FROM a WHERE (x = 1 AND y = 2) OR z + 1 = 3').complexity()
+    assert counts.where_equalities == 3
+    assert counts.where_and_or == 2
+    assert counts.where_arithmetic_operations == 1
+
+
+def test_parenthesized_conjunction_keeps_join_comparisons():
+    counts = Query('SELECT 1 FROM a, b WHERE ((a.id = b.id AND a.x = 1) AND b.y = 2)').complexity()
+    assert counts.joins_equalities == 1
+    assert counts.where_equalities == 2
+    assert counts.where_and_or == 1
+
+
+def test_case_and_cast_each_count_once():
+    counts = Query('SELECT CAST(CASE WHEN x = 1 THEN 2 WHEN x = 2 THEN 3 END AS INT) FROM t').complexity()
+    assert counts.functions == 2
+    assert counts.projections_operations == 0
+
+
+def test_using_counts_one_equality_per_column():
+    counts = Query('SELECT 1 FROM a JOIN b USING (id, name)').complexity()
+    assert counts.joins_equalities == 2
+    assert counts.join_and_or == 0
+
+
+def test_null_safe_comparisons():
+    counts = Query('''
+        SELECT 1 FROM a JOIN b ON a.id IS NOT DISTINCT FROM b.id AND a.x IS DISTINCT FROM b.x
+        WHERE a.y IS DISTINCT FROM 1 AND b.z IS NOT DISTINCT FROM 2
+    ''').complexity()
+    assert counts.joins_equalities == counts.joins_inequalities == 1
+    assert counts.where_equalities == counts.where_inequalities == 1
+
+
+@pytest.mark.parametrize('suffix, cross', [('', 1), (' WHERE a.id = b.id', 0)])
+def test_join_on_true(suffix, cross):
+    counts = Query('SELECT 1 FROM a JOIN b ON (TRUE)' + suffix).complexity()
+    assert counts.joins_cross == cross
+    assert counts.joins_inner == 1 - cross
+
+
+def test_group_by_expression_counts_referenced_columns():
+    counts = Query('SELECT 1 FROM t GROUP BY x + y, LOWER(z)').complexity()
+    assert counts.group_by_columns == 3
+
+
+def test_distinct_references_across_branches_and_ctes():
+    counts = Query('''
+        WITH c AS (SELECT id FROM t)
+        SELECT a.id FROM t a UNION ALL SELECT b.id FROM t b UNION ALL SELECT id FROM c
+    ''').complexity()
+    assert counts.table_references == 4
+    assert counts.distinct_table_references == counts.distinct_column_references == 2
+
+
+@pytest.mark.parametrize('operation, suffix, distinct, limit, offset', [
+    ('UNION ALL', '', False, False, False),
+    ('UNION', 'LIMIT 0', True, True, False),
+    ('INTERSECT', 'OFFSET 0', True, False, True),
+    ('EXCEPT', 'LIMIT 3 OFFSET 2', True, True, True),
+    ('UNION ALL', 'ORDER BY 1 LIMIT 0 OFFSET 0', False, True, True),
+])
+def test_set_operation_complexity_flags(operation, suffix, distinct, limit, offset):
+    counts = Query(f'SELECT 1 {operation} SELECT 2 {suffix}').complexity()
+
+    assert counts.has_distinct is distinct
+    assert counts.has_limit is limit
+    assert counts.has_offset is offset
+
+
+def test_set_operation_preserves_branch_modifiers():
+    counts = Query('''
+        (SELECT DISTINCT x FROM a ORDER BY x LIMIT 1)
+        UNION ALL SELECT x FROM b OFFSET 2
+    ''').complexity()
+
+    assert counts.has_distinct
+    assert counts.has_limit
+    assert counts.has_offset
+    assert counts.order_by_columns == 1
+
+
+@pytest.mark.parametrize('operation', ['UNION ALL', 'INTERSECT', 'EXCEPT'])
+@pytest.mark.parametrize('order_by, expected', [('1', 1), ('x DESC, y ASC', 2), ('x + y', 2)])
+def test_set_operation_counts_trailing_order_by(operation, order_by, expected):
+    counts = Query(f'SELECT x, y FROM a {operation} SELECT x, y FROM b ORDER BY {order_by}').complexity()
+
+    assert counts.order_by_columns == expected
+
+
+def test_order_by_expression_counts_referenced_columns():
+    counts = Query('SELECT 1 FROM t ORDER BY x + y, LOWER(z)').complexity()
+
+    assert counts.order_by_columns == 3
+
+
+def test_branch_and_trailing_order_by_are_counted_once_each():
+    counts = Query('''
+        (SELECT x, y FROM a ORDER BY x LIMIT 1)
+        UNION ALL SELECT x, y FROM b
+        UNION ALL SELECT x, y FROM c ORDER BY x, y
+    ''').complexity()
+
+    assert counts.order_by_columns == 3
+
+
+def test_set_operation_includes_functions_in_trailing_order_by():
+    counts = Query('''
+        SELECT LOWER(x) AS name FROM a UNION ALL SELECT x FROM b
+        ORDER BY LENGTH(name)
+    ''').complexity()
+
+    assert counts.order_by_columns == 1
+    assert counts.functions == 2
+    assert counts.projections_operations == 0
+
+
+@pytest.mark.parametrize('projection', ['*', 'id', 'a.id, b.id', 'id, a.id, b.id'])
+def test_using_counts_both_source_columns_once(projection):
+    counts = Query(f'SELECT {projection} FROM a JOIN b USING (id) ORDER BY id').complexity()
+    assert counts.distinct_column_references == 2
+    assert counts.joins_equalities == 1
+
+
+def test_chained_using_counts_each_source_once():
+    counts = Query('SELECT id FROM a JOIN b USING (id, name) JOIN c USING (id)').complexity()
+    assert counts.distinct_column_references == 5
+    assert counts.joins_equalities == 3
+
+
+def test_positional_group_by_counts_each_key_once():
+    counts = Query('SELECT x + y, z FROM t GROUP BY 1, 2 ORDER BY 1, 2').complexity()
+    assert counts.group_by_columns == counts.order_by_columns == 2
+    assert counts.distinct_column_references == 3
+
+
+@pytest.mark.parametrize('sql, expected', [
+    ('SELECT x AS z FROM a ORDER BY z', 1),
+    ('SELECT x + y AS total FROM a GROUP BY total ORDER BY total', 2),
+    ('SELECT SUM(x) AS total FROM a HAVING total > 1 ORDER BY total', 1),
+    ('SELECT 1 AS constant_value ORDER BY constant_value', 0),
+    ('SELECT x AS "Label" FROM a ORDER BY "Label"', 1),
+    ('SELECT x AS z FROM a ORDER BY a.z', 2),
+    ('SELECT x AS z FROM a WHERE z > 1 ORDER BY z', 2),
+])
+def test_output_aliases_do_not_add_source_columns(sql, expected):
+    assert Query(sql).complexity().distinct_column_references == expected
+
+
+@pytest.mark.parametrize('operator, equalities, inequalities', [
+    ('=', 1, 0), ('IS NOT DISTINCT FROM', 1, 0),
+    ('<>', 0, 1), ('!=', 0, 1), ('IS DISTINCT FROM', 0, 1),
+    ('<', 0, 1), ('<=', 0, 1), ('>', 0, 1), ('>=', 0, 1),
+])
+def test_having_comparisons(operator, equalities, inequalities):
+    counts = Query(f'SELECT COUNT(*) FROM t HAVING COUNT(*) {operator} 2').complexity()
+    assert counts.having_equalities == equalities
+    assert counts.having_inequalities == inequalities
+    assert counts.where_equalities == counts.where_inequalities == 0
+
+
+def test_having_comparisons_across_branches():
+    counts = Query('''
+        SELECT x FROM a WHERE x = 1 GROUP BY x HAVING COUNT(*) = 2 OR SUM(y) > 3
+        UNION ALL
+        SELECT x FROM b GROUP BY x HAVING MIN(y) <> 0 AND MAX(y) = 5
+    ''').complexity()
+    assert counts.having_equalities == counts.having_inequalities == 2
+    assert counts.having_and_or == 2
+    assert counts.where_equalities == 1

@@ -1,4 +1,12 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ReferenceCounts:
+    """Identities seen during one traversal of SELECTs, CTEs and set operations."""
+    tables: set[tuple[str, str, str]] = field(default_factory=set)
+    columns: set[tuple[tuple[str, str, str], str]] = field(default_factory=set)
+
 
 @dataclass
 class QueryComplexity:
@@ -35,13 +43,15 @@ class QueryComplexity:
             joins_outer=self.joins_outer + other.joins_outer,
             joins_self=self.joins_self + other.joins_self,
             joins_cross=self.joins_cross + other.joins_cross,
-            join_subqueries=self.join_subqueries + other.join_subqueries,
+            from_subqueries=self.from_subqueries + other.from_subqueries,
             where_and_or=self.where_and_or + other.where_and_or,
             where_arithmetic_operations=self.where_arithmetic_operations + other.where_arithmetic_operations,
             where_equalities=self.where_equalities + other.where_equalities,
             where_inequalities=self.where_inequalities + other.where_inequalities,
             group_by_columns=self.group_by_columns + other.group_by_columns,
             having_and_or=self.having_and_or + other.having_and_or,
+            having_equalities=self.having_equalities + other.having_equalities,
+            having_inequalities=self.having_inequalities + other.having_inequalities,
             order_by_columns=self.order_by_columns + other.order_by_columns,
             has_limit=self.has_limit or other.has_limit,
             has_offset=self.has_offset or other.has_offset
@@ -61,7 +71,7 @@ class QueryComplexity:
     '''The maximum number of nested subquery levels, or zero when there are no subqueries.'''
 
     functions: int
-    '''The number of functions used in the query.'''
+    '''The number of scalar calls, including CAST and CASE expressions.'''
 
     aggregation_functions: int
     '''The number of aggregation functions used in the query.'''
@@ -81,7 +91,7 @@ class QueryComplexity:
     '''The number of SELECT-list items that are * or table.* across the query.'''
 
     projections_operations: int
-    '''The number of operations (e.g., functions, expressions) in the projections of the query.'''
+    '''The number of arithmetic operations in the projections of the query.'''
 
     has_distinct: bool
     '''Indicates whether the query has a DISTINCT clause anywhere.'''
@@ -92,7 +102,7 @@ class QueryComplexity:
     '''The number of table references in the query.'''
 
     distinct_table_references: int
-    '''The number of distinct table references in the query.'''
+    '''The number of distinct tables across the query, ignoring aliases.'''
 
     join_and_or: int
     '''The number of AND and OR connectors across all JOIN conditions.'''
@@ -119,24 +129,24 @@ class QueryComplexity:
     '''The number of SELF JOINs in the query.'''
 
     joins_cross: int
-    '''The number of CROSS JOINs in the query.'''
+    '''The number of Cartesian products remaining after applying join conditions.'''
 
-    join_subqueries: int
-    '''The number of subqueries used in JOIN conditions.'''
+    from_subqueries: int
+    '''The number of subqueries used as FROM or JOIN sources.'''
     # endregion
 
     # region: WHERE
     where_and_or: int
-    '''The number of AND and OR connectors across all WHERE clauses.'''
+    '''The number of AND and OR connectors across all filter conditions from ON and WHERE.'''
 
     where_arithmetic_operations: int
-    '''The number of arithmetic operators across all WHERE clauses'''
+    '''The number of arithmetic operators across all filter conditions from ON and WHERE'''
 
     where_equalities: int
-    '''The number of equality operators across all WHERE clauses.'''
+    '''The number of equality operators across all filter conditions from ON and WHERE.'''
 
     where_inequalities: int
-    '''The number of inequality operators across all WHERE clauses.'''
+    '''The number of inequality operators across all filter conditions from ON and WHERE.'''
     # endregion
 
     # region: GROUP BY
@@ -147,6 +157,12 @@ class QueryComplexity:
     # region: HAVING
     having_and_or: int
     '''The number of AND and OR connectors across all HAVING clauses.'''
+
+    having_equalities: int
+    """The number of equality comparisons in HAVING, including IS NOT DISTINCT FROM."""
+
+    having_inequalities: int
+    """The number of inequality comparisons in HAVING, including IS DISTINCT FROM."""
     # endregion
 
     # region: ORDER BY

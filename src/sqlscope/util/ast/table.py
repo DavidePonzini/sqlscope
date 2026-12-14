@@ -34,3 +34,8 @@ def get_schema(table: exp.Table) -> str | None:
     return None
 
 
+
+
+def identity(source: exp.Table, default_schema: str) -> tuple[str, str, str]:
+    """Qualified table identity independent of its local alias."""
+    return source.catalog, get_schema(source) or default_schema, get_real_name(source)

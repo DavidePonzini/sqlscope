@@ -8,8 +8,20 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .select import Select
 
-from ..query_complexity import QueryComplexity
+from ..query_complexity import QueryComplexity, ReferenceCounts
 from ...dialects import Dialect
+
+
+def count_key_columns(keys: list[exp.Expr]) -> int:
+    """Count column references and positional keys in GROUP BY or ORDER BY."""
+    count = 0
+    for item in keys:
+        key = item.this if isinstance(item, exp.Ordered) else item
+        if key.unnest().is_int:
+            count += 1
+        else:
+            count += sum(1 for _ in key.find_all(exp.Column))
+    return count
 
 
 class SetOperation(ABC):
@@ -60,7 +72,7 @@ class SetOperation(ABC):
         return []
 
     @abstractmethod
-    def complexity(self) -> QueryComplexity | None:
+    def complexity(self, *, _seen: ReferenceCounts | None = None) -> QueryComplexity | None:
         '''Returns a QueryComplexity object representing the complexity of the query.'''
         pass
     

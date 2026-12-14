@@ -1,5 +1,5 @@
-from .set_operation import SetOperation
-from ..query_complexity import QueryComplexity
+from .set_operation import SetOperation, count_key_columns
+from ..query_complexity import QueryComplexity, ReferenceCounts
 from ...catalog import Table, Constraint, ConstraintType, ConstraintColumn
 
 from abc import ABC
@@ -7,6 +7,7 @@ from copy import deepcopy
 import sqlglot
 from sqlglot import exp
 from ...dialects import Dialect
+from ...util.ast import count_functions
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -144,11 +145,13 @@ class BinarySetOperation(SetOperation, ABC):
         except Exception:
             return None
     
-    def complexity(self) -> QueryComplexity | None:
+    def complexity(self, *, _seen: ReferenceCounts | None = None) -> QueryComplexity | None:
         # Combine the complexity of the left and right set operations, and add one for this set operation
 
-        left_complexity = self.left.complexity()
-        right_complexity = self.right.complexity()
+        if _seen is None:
+            _seen = ReferenceCounts()
+        left_complexity = self.left.complexity(_seen=_seen)
+        right_complexity = self.right.complexity(_seen=_seen)
 
         if left_complexity is not None and right_complexity is not None:
             combined_complexity = left_complexity + right_complexity
@@ -160,6 +163,20 @@ class BinarySetOperation(SetOperation, ABC):
             return None
 
         combined_complexity.set_operations += 1
+        order_by = self.order_by
+        combined_complexity.order_by_columns += count_key_columns(order_by)
+        for key in order_by:
+            functions = count_functions(key)
+            combined_complexity.functions += functions.other + functions.cast
+            combined_complexity.aggregation_functions += functions.aggregation
+            combined_complexity.window_functions += functions.window
+
+        if not combined_complexity.has_distinct and self.distinct:
+            combined_complexity.has_distinct = True
+        if not combined_complexity.has_limit and self.limit is not None:
+            combined_complexity.has_limit = True
+        if not combined_complexity.has_offset and self.offset is not None:
+            combined_complexity.has_offset = True
 
         return combined_complexity
     

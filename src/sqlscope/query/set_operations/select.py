@@ -1,5 +1,5 @@
-from .set_operation import SetOperation
-from ..query_complexity import QueryComplexity
+from .set_operation import SetOperation, count_key_columns
+from ..query_complexity import QueryComplexity, ReferenceCounts
 from .. import extractors
 from ..tokenized_sql import TokenizedSQL
 from ..typechecking import get_type, rewrite_expression
@@ -350,7 +350,9 @@ class Select(SetOperation, TokenizedSQL):
 
         # Resolve which table this column belongs to
         if table_name:
-            table_idx = next((i for i, t in enumerate(self.referenced_tables) if t.name == table_name), None)
+            schema = util.ast.column.get_schema(column)
+            table_idx = next((i for i, t in enumerate(self.referenced_tables)
+                              if t.name == table_name and (schema is None or t.schema_name == schema)), None)
         else:
             table_idx = next((i for i, t in enumerate(self.referenced_tables)
                             if any(c.name == name for c in t.columns)), None)
@@ -420,31 +422,64 @@ class Select(SetOperation, TokenizedSQL):
     # endregion
 
     # region Joins
-    def get_join_conditions(self) -> list[exp.Expr]:
-        '''Returns a list of join conditions used in the main query.'''
+    def _join_tables(self, condition: exp.Expr) -> tuple[int, int] | None:
+        """Each side of a join comparison must resolve to one distinct table reference."""
+        if not isinstance(condition, exp.Predicate) or not isinstance(condition, exp.Binary):
+            return None
+        if condition.find(exp.Query, exp.Or):
+            return None
+
+        def operand_table(operand: exp.Expr) -> int | None:
+            tables = {self.get_table_idx_for_column(col) for col in operand.find_all(exp.Column)}
+            return tables.pop() if len(tables) == 1 else None
+
+        left = operand_table(condition.this)
+        right = operand_table(condition.expression)
+        if left is None or right is None or left == right:
+            return None
+        return left, right
+
+    def _condition_groups(self) -> Iterable[tuple[list[exp.Expr], list[exp.Expr]]]:
+        """Keep each ON and WHERE separate so connectors never span clauses."""
         if not self.ast:
-            return []
+            return
+        clauses = [join.args.get('on') for join in self.ast.args.get('joins', [])]
+        clauses.append(self.where)
+        for clause in clauses:
+            if clause is None:
+                continue
+            joins: list[exp.Expr] = []
+            filters: list[exp.Expr] = []
+            # Distributing OR over AND duplicates comparisons and arithmetic.
+            clause = clause.unnest()
+            pending = [clause]
+            while pending:
+                condition = pending.pop().unnest()
+                if isinstance(condition, exp.And):
+                    pending.extend((condition.expression, condition.this))
+                    continue
+                target = joins if self._join_tables(condition) else filters
+                target.append(condition)
+            yield joins, filters
 
-        join_conditions = []
-        for join in self.ast.args.get('joins', []):
-            on_condition = join.args.get('on')
-            if on_condition:
-                join_conditions.append(on_condition)
-        
-        return join_conditions
-    
+    def get_join_conditions(self) -> list[exp.Expr]:
+        """Return cross-table comparisons from ON and WHERE."""
+        return [condition for joins, _ in self._condition_groups() for condition in joins]
+
+    def get_where_conditions(self) -> list[exp.Expr]:
+        """Return remaining filters from ON and WHERE, including whole disjunctions."""
+        return [condition for _, filters in self._condition_groups() for condition in filters]
+
     def get_join_equalities(self) -> list[tuple[exp.Column, exp.Column]]:
-        '''Returns a list of join equality conditions used in the main query.'''
-        result: list[tuple[exp.Column, exp.Column]] = []
+        """Return direct column equalities between distinct table references."""
+        return [
+            (condition.this, condition.expression)
+            for condition in self.get_join_conditions()
+            if isinstance(condition, exp.EQ)
+            and isinstance(condition.this, exp.Column)
+            and isinstance(condition.expression, exp.Column)
+        ]
 
-        for join_condition in self.get_join_conditions():
-            result.extend(util.ast.extract_column_equalities(join_condition))
-
-        if self.where:
-            result.extend(util.ast.extract_column_equalities(self.where))
-
-        return result
-    
     def get_left_tables(self, table_name: str) -> list[Table]:
         '''Returns the tables to the left of the given table alias in FROM/JOIN order.'''
         for idx, table in enumerate(self.referenced_tables):
@@ -836,7 +871,55 @@ class Select(SetOperation, TokenizedSQL):
 
         return f'{pre}{self.__class__.__name__}("{stripped_sql}" | {output_columns}{ast_status})'
     
-    def complexity(self) -> QueryComplexity | None:
+    def _count_new_columns(self, identities: list[tuple[str, str, str]], seen: ReferenceCounts) -> int:
+        """Count source columns once, including implicit references in USING."""
+        if not self.ast:
+            return 0
+
+        def identifier_name(identifier: exp.Identifier) -> str:
+            return identifier.name if identifier.quoted else identifier.name.lower()
+
+        before = len(seen.columns)
+        merged = set()
+        for right, join in enumerate(self.ast.args.get('joins', []), start=1):
+            for identifier in join.args.get('using') or []:
+                name = identifier_name(identifier)
+                if name not in merged:
+                    # Resolve the left input from the catalog when available.
+                    # Without a schema, use the preceding source.
+                    left = next((i for i, table in enumerate(self.referenced_tables[:right])
+                                 if table.has_column(name)), right - 1)
+                    seen.columns.add((identities[left], name))
+                    merged.add(name)
+                seen.columns.add((identities[right], name))
+
+        aliases = {
+            identifier_name(item.args['alias']) for item in self.ast.expressions
+            if isinstance(item, exp.Alias)
+        }
+        for col in self.ast.find_all(exp.Column):
+            if col.is_star:
+                continue
+            name = util.ast.column.get_real_name(col)
+            if not col.table:
+                if name in merged:
+                    continue
+                if name in aliases:
+                    clause = col.find_ancestor(exp.Order, exp.Group, exp.Having, exp.Qualify)
+                    if clause is not None and clause.parent is self.ast:
+                        # The projection already contributes its source references.
+                        continue
+            index = self.get_table_idx_for_column(col)
+            if index is None and not col.table and len(identities) == 1:
+                index = 0
+            if index is not None and index < len(identities):
+                source_key = identities[index]
+            else:
+                source_key = (col.catalog, col.db or self.search_path, col.table)
+            seen.columns.add((source_key, name))
+        return len(seen.columns) - before
+
+    def complexity(self, *, _seen: ReferenceCounts | None = None) -> QueryComplexity | None:
         direct_subqueries = [subquery for subquery, _, depth in self.subqueries if depth == 1]
         max_subquery_depth = max((depth for _, _, depth in self.subqueries), default=0)
 
@@ -846,40 +929,72 @@ class Select(SetOperation, TokenizedSQL):
             return None
 
         function_counts = util.ast.count_functions(stripped.ast)
-        functions = function_counts.other
+        functions = function_counts.other + function_counts.cast
         aggregation_functions = function_counts.aggregation
         window_functions = function_counts.window
 
-        distinct_columns = {
-            f'{stripped.get_table_idx_for_column(col)}.{util.ast.column.get_real_name(col)}'
-            for col in stripped.ast.find_all(exp.Column)
-            if not col.is_star
-        }
-        distinct_columns = len(distinct_columns)
+        if _seen is None:
+            _seen = ReferenceCounts()
+        # Count only new identities so summing branches preserves global distinctness.
+        source_ast = self.ast or stripped.ast
+        sources = []
+        from_clause = source_ast.args.get('from_')
+        if from_clause:
+            sources.append(from_clause.this)
+        sources.extend(join.this for join in source_ast.args.get('joins', []))
+        identities = [
+            util.ast.table.identity(source, stripped.search_path)
+            if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
+            else ('', str(id(self)), str(position))
+            for position, source in enumerate(sources)
+        ]
+        new_tables = len(set(identities) - _seen.tables)
+        _seen.tables.update(identities)
+        distinct_columns = stripped._count_new_columns(identities, _seen)
 
         projection_stars = sum(col.is_star for col in stripped.ast.expressions)
         projections = len(stripped.ast.expressions) - projection_stars
         projection_operations_counts = sum(util.ast.count_functions(col).arithmetic for col in stripped.ast.expressions)
 
         table_references = len(stripped.referenced_tables)
-        distinct_table_references = len({ (t.schema_name, t.name) for t in stripped.referenced_tables })
+        groups = list(stripped._condition_groups())
+        pairs = {
+            pair for conditions, _ in groups for condition in conditions
+            if (pair := stripped._join_tables(condition)) is not None
+        }
+        joins = util.ast.count_joins(stripped.ast, pairs, stripped.search_path)
 
-        joins = util.ast.count_joins(stripped.ast)
-        conditions = stripped.get_join_conditions()
-        join_operations = [util.ast.count_functions(condition) for condition in conditions]
-        join_equalities = sum(1 for condition in conditions for _ in condition.find_all(exp.EQ))
-        join_inequalities = sum(1 for condition in conditions for _ in condition.find_all(exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE))
-        join_subqueries = sum(depth == 1 and any(c in clause for c in ('ON', 'JOIN', 'FROM')) for _, clause, depth in self.subqueries)
+        def condition_counts(clauses: Iterable[list[exp.Expr]]) -> tuple[int, int, int, int]:
+            connectors = arithmetic = equalities = inequalities = 0
+            for conditions in clauses:
+                # Restore only the ANDs removed by splitting this clause into conjuncts.
+                connectors += max(0, len(conditions) - 1)
+                for condition in conditions:
+                    counts = util.ast.count_functions(condition)
+                    connectors += counts.connector
+                    arithmetic += counts.arithmetic
+                    equalities += sum(1 for _ in condition.find_all(exp.EQ, exp.NullSafeEQ))
+                    inequalities += sum(1 for _ in condition.find_all(exp.NEQ, exp.NullSafeNEQ, exp.LT, exp.LTE, exp.GT, exp.GTE))
+            return connectors, arithmetic, equalities, inequalities
 
-        where_counts = util.ast.count_functions(stripped.where) if stripped.where else None
-        where_and_or = where_counts.connector if where_counts else 0
-        where_arithmetic_operations = where_counts.arithmetic if where_counts else 0
-        where_equalities = sum(1 for _ in stripped.where.find_all(exp.EQ)) if stripped.where else 0
-        where_inequalities = sum(1 for _ in stripped.where.find_all(exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)) if stripped.where else 0
+        join_and_or, join_arithmetic_operations, join_equalities, join_inequalities = condition_counts(
+            conditions for conditions, _ in groups
+        )
+        where_and_or, where_arithmetic_operations, where_equalities, where_inequalities = condition_counts(
+            conditions for _, conditions in groups
+        )
+        join_equalities += sum(len(join.args.get('using') or []) for join in stripped.ast.args.get('joins', []))
+        from_subqueries = sum(
+            depth == 1 and clause.partition(' - ')[0].endswith(('FROM', 'JOIN'))
+            for _, clause, depth in self.subqueries
+        )
 
-        group_by_columns = len(stripped.group_by)
-        having_and_or = util.ast.count_functions(stripped.having).connector if stripped.having else 0
-        order_by_columns = len(stripped.order_by)
+        group_by_columns = count_key_columns(stripped.group_by)
+        having = stripped.having
+        having_and_or, _, having_equalities, having_inequalities = condition_counts(
+            [[having]] if having is not None else []
+        )
+        order_by_columns = count_key_columns(stripped.order_by)
 
         result = QueryComplexity(
             ctes=0,             # this is a single SELECT query, so no CTEs are present
@@ -895,9 +1010,9 @@ class Select(SetOperation, TokenizedSQL):
             projections_operations=projection_operations_counts,
             has_distinct=stripped.distinct,
             table_references=table_references,
-            distinct_table_references=distinct_table_references,
-            join_and_or=sum(count.connector for count in join_operations),
-            joins_arithmetic_operations=sum(count.arithmetic for count in join_operations),
+            distinct_table_references=new_tables,
+            join_and_or=join_and_or,
+            joins_arithmetic_operations=join_arithmetic_operations,
             joins_equalities=join_equalities,
             joins_inequalities=join_inequalities,
             joins_natural=joins.natural,
@@ -905,13 +1020,15 @@ class Select(SetOperation, TokenizedSQL):
             joins_outer=joins.outer,
             joins_self=joins.self_joins,
             joins_cross=joins.cross,
-            join_subqueries=join_subqueries,
+            from_subqueries=from_subqueries,
             where_and_or=where_and_or,
             where_arithmetic_operations=where_arithmetic_operations,
             where_equalities=where_equalities,
             where_inequalities=where_inequalities,
             group_by_columns=group_by_columns,
             having_and_or=having_and_or,
+            having_equalities=having_equalities,
+            having_inequalities=having_inequalities,
             order_by_columns=order_by_columns,
             has_limit=self.limit is not None,
             has_offset=self.offset is not None,
@@ -919,7 +1036,7 @@ class Select(SetOperation, TokenizedSQL):
 
         # Each direct subquery accounts for its own descendants.
         for subquery in direct_subqueries:
-            subquery_complexity = subquery.complexity()
+            subquery_complexity = subquery.complexity(_seen=_seen)
             if subquery_complexity:
                 result += subquery_complexity
 
